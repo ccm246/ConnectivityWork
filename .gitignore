@@ -1,0 +1,16 @@
+# This repo tracks only the analysis scripts + docs. All raw and generated
+# geospatial data (WDPA shapefiles, HFP rasters, WWF shapefiles, Circuitscape
+# outputs, checkpoints) stays local -- see README.md for how to obtain or
+# regenerate it. Everything is ignored by default; specific files are
+# allow-listed below so new large/generated files don't get committed by
+# accident.
+*
+
+!.gitignore
+!README.md
+!PAI_WWF_workflow.R
+!PAI_replication_workflow.R
+!PAI_Calculation_Manual.md
+
+# macOS
+.DS_Store
