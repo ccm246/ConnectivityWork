@@ -64,7 +64,7 @@ terraOptions(memfrac = 0.3)
 
 ## ---- Paths (edit to match your machine) ------------------------------
 base_dir   <- "~/Desktop/ConnectivityWork"
-wdpa_dir   <- file.path(base_dir, "WDPA_Jul2026_Public_shp")
+wdpa_dir   <- file.path(base_dir, "WDPA_Aug2026_Public_shp")
 hfp_dir    <- file.path(base_dir, "hfp/2020")
 work_dir   <- file.path(base_dir, "PAI_replication_outputs")
 dir.create(work_dir, showWarnings = FALSE)
@@ -90,14 +90,40 @@ study_bbox <- NULL         # <-- EDIT if useful, e.g. c(33.5, -5, 42, 5)
 # available as points in WDPA (no polygon boundary reported).
 
 zips <- list.files(wdpa_dir, pattern = "^WDPA_.*_shp_[0-9]\\.zip$", full.names = TRUE)
-unzip_dirs <- file.path(wdpa_dir, paste0("part", seq_along(zips)))
-mapply(function(z, d) if (!dir.exists(d)) unzip(z, exdir = d), zips, unzip_dirs)
+if (length(zips) > 0) {
+  unzip_dirs <- file.path(wdpa_dir, paste0("part", seq_along(zips)))
+  mapply(function(z, d) if (!dir.exists(d)) unzip(z, exdir = d), zips, unzip_dirs)
+} else {
+  # No zip files present -- reuse whatever part* folders were already
+  # extracted in an earlier run (e.g. zips deleted post-extraction to save
+  # disk space). Falling through silently here previously caused pa_polys/
+  # pa_points to end up NULL with no error (see PAI_Replication_Notes.md).
+  unzip_dirs <- list.dirs(wdpa_dir, recursive = FALSE)
+  unzip_dirs <- unzip_dirs[grepl("^part[0-9]+$", basename(unzip_dirs))]
+  if (length(unzip_dirs) == 0) {
+    stop("No WDPA_*_shp_N.zip files in ", wdpa_dir, " and no already-extracted ",
+         "part* folders either -- download the WDPA shapefile split zips from ",
+         "protectedplanet.net and place them in this folder.")
+  }
+  message("No zip files found in ", wdpa_dir, " -- reusing already-extracted ",
+          "folders: ", paste(basename(unzip_dirs), collapse = ", "))
+}
 
 # WDPA shapefile naming has varied between "-polygons"/"_polygons" across
 # download vintages -- match either.
 poly_files  <- list.files(unzip_dirs, pattern = "[-_]polygons\\.shp$", full.names = TRUE, recursive = TRUE, ignore.case = TRUE)
 point_files <- list.files(unzip_dirs, pattern = "[-_]points\\.shp$",   full.names = TRUE, recursive = TRUE, ignore.case = TRUE)
-stopifnot(length(poly_files) == length(zips), length(point_files) == length(zips))
+if (length(poly_files) == 0 || length(point_files) == 0) {
+  stop("No WDPA polygon/point shapefiles found under ", paste(unzip_dirs, collapse = ", "),
+       " -- check extraction completed. poly_files: ", length(poly_files),
+       ", point_files: ", length(point_files))
+}
+if (length(unzip_dirs) < 3) {
+  warning(length(unzip_dirs), " of 3 expected WDPA part folders found (",
+          paste(basename(unzip_dirs), collapse = ", "), ") -- results will be ",
+          "based on an INCOMPLETE global WDPA extract. See README/data sourcing ",
+          "notes if you need the missing part(s).")
+}
 
 # Build an OGR SQL WHERE clause if filtering by ISO3, and/or a WKT bbox
 # filter, so st_read only pulls in matching records instead of the whole
@@ -333,58 +359,18 @@ stopifnot(identical(dim(resistance_final), dim(pa_raster)))
 ##############################################################################
 ## STEP 9: Run Circuitscape
 ##############################################################################
-## do this directly in julia ##
-
-# If calling Julia from R gives you trouble (e.g., `system()` can't find Julia on your PATH, or environment/package issues), run Circuitscape directly from a Julia session or terminal instead — outside of R entirely:
+# do this directly in julia ##
+# capture the result into a named variable on its own:
+#   
+##   result = compute("pai_config.ini")
 # 
-# 1. Open a terminal (or the Julia application) and launch Julia by typing `julia`.
-# 2. At the Julia prompt, run:
-# ```julia
-# cd("/Users/colleenmiller/Desktop/ConnectivityWork/PAI_replication_outputs")
-# using Circuitscape
-# compute("pai_config.ini")
-# ```
-#    (Use the full file path to `pai_config.ini` if it isn't in Julia's current working directory — check with `pwd()` in Julia, or set the directory first with `cd("your/path/here")`.)
-# 3. Alternatively, run it directly from the terminal without opening an interactive Julia session:
-# ```bash
-# julia -e 'using Circuitscape; compute("pai_config.ini")'
-# ```
-#    from within the folder containing your `.ini` file and ASCII rasters.
-# 4. Once finished, return to R to read and process the output files as shown in Step 10 below — R doesn't need to have launched the Julia process to read files Julia produced.
-#                                            
-
-## R code if it worke d##
-
-# julia_path <- Sys.which("julia")
-# if (julia_path == "") {
-#   message("Julia not found on PATH. Install it (https://julialang.org/downloads/) ",
-#           "and run `using Pkg; Pkg.add(\"Circuitscape\")` in a Julia session before continuing.")
-# }
-# 
-# ini_content <- "
-# [Circuitscape mode]
-# data_type = raster
-# scenario = one-to-all
-# 
-# [Habitat raster or graph]
-# habitat_file = resistance.asc
-# habitat_map_is_resistances = True
-# 
-# [Short circuit regions (aka polygons)]
-# point_file = pa_centroids.asc
-# 
-# [Output options]
-# write_cur_maps = False
-# output_file = pai_results
-# "
-# writeLines(ini_content, "pai_config.ini")
-# 
-# if (julia_path != "") {
-#   system("julia -e 'using Circuitscape; compute(\"pai_config.ini\")'")
-# } else {
-#   message("Skipping automatic Circuitscape run -- run pai_config.ini manually in Julia, ",
-#           "then continue with Step 10.")
-# }
+# Run that by itself first, and confirm it returns/prints a matrix. Once you have it, run this as a separate step:
+#   
+##   using DelimitedFiles
+## open("pai_results_effective_resistances.txt", "w") do io
+## println(io, "PA_ID\tReff")
+## writedlm(io, result, '\t')
+## end
 
 ##############################################################################
 ## STEP 10: Process Results and Derive PAI
