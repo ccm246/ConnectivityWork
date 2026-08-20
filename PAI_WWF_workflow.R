@@ -97,8 +97,12 @@ load_nodes <- function(file_specs) {
 # buffer. Matches PAI_Calculation_Manual.md Step 1 either way.
 derive_study_area <- function(nodes, boundary_path = NULL, buffer_m = 50000) {
   if (!is.null(boundary_path)) {
-    boundary <- st_make_valid(st_transform(st_read(boundary_path, quiet = TRUE), 4326))
-    base_geom <- st_union(st_geometry(boundary))
+    # boundary_path may be one or several files (e.g. a merged landscape
+    # spanning multiple named boundary shapefiles) -- read and union all.
+    boundary_geoms <- lapply(boundary_path, function(p) {
+      st_geometry(st_make_valid(st_transform(st_read(p, quiet = TRUE), 4326)))
+    })
+    base_geom <- st_union(do.call(c, boundary_geoms))
   } else {
     base_geom <- st_minimum_rotated_rectangle(st_union(st_geometry(nodes)))
   }
@@ -134,9 +138,13 @@ build_resistance_surface <- function(study_area_sf, out_dir, resample_fact = NUL
 
   # *** Same caveat as the original script: single-variable HFI power-law
   # shortcut, not the paper's full HFI+NDVI mixed-effects model. ***
-  hfp_min <- global(hfp_clip, "min", na.rm = TRUE)[1, 1]
-  hfp_max <- global(hfp_clip, "max", na.rm = TRUE)[1, 1]
+  # hfp_min/hfp_max must come from hfp_adj (post zero-substitution), not the
+  # raw clip -- a genuine 0 in the raw data makes hfp_min^(-0.014) = Inf,
+  # which collapses permeability (and hence resistance_final) to a flat
+  # constant with no error. Hit this with PACHA's real zero-HFP pixels.
   hfp_adj <- app(hfp_clip, fun = function(x) ifelse(x == 0, 0.1, x))
+  hfp_min <- global(hfp_adj, "min", na.rm = TRUE)[1, 1]
+  hfp_max <- global(hfp_adj, "max", na.rm = TRUE)[1, 1]
   permeability <- app(hfp_adj, fun = function(x) {
     (x^(-0.014) - hfp_max^(-0.014)) / (hfp_min^(-0.014) - hfp_max^(-0.014))
   })
@@ -235,28 +243,21 @@ prep_landscape <- function(cfg) {
 nepal_dir <- file.path(wwf_dir, "Nepal polygons")
 soknot_dir <- file.path(wwf_dir, "SOKNOT CORRIDOR NETWORK and Geoscope")
 kanchan_dir <- file.path(wwf_dir, "Kanchan_UK")
+pacha_dir <- file.path(wwf_dir, "PACHA corridor prioritization")
 
 landscapes <- list(
+  # Kanchan_UK's 13 TAL corridors (final_tal_13corrid_may2026_dd.shp, NAME_
+  # field) are pooled in here as nodes alongside the PAs -- same landscape
+  # (Nepal TAL), per your call to run them together rather than as separate
+  # PA-isolation vs. corridor-isolation results.
   Nepal_TAL = list(
     name = "Nepal_TAL",
     node_files = list(
       list(path = file.path(nepal_dir, "tal_pas2026_dd.shp"), name_field = "PAS_NAME"),
-      list(path = file.path(nepal_dir, "tal_india_pas.shp"), name_field = "TMU_NAME")
-    ),
-    boundary_file = file.path(nepal_dir, "talb_dd.shp"),
-    buffer_m = 50000,
-    resample_fact = NULL
-  ),
-  # Separate from Nepal_TAL by design -- corridors are isolation nodes here,
-  # vs. PAs for Nepal_TAL, so results measure different things and shouldn't
-  # be pooled. Same TAL boundary as Nepal_TAL, just the 13 named corridors
-  # (final_tal_13corrid_may2026_dd.shp, NAME_ field) as nodes instead of PAs.
-  Kanchan_UK = list(
-    name = "Kanchan_UK",
-    node_files = list(
+      list(path = file.path(nepal_dir, "tal_india_pas.shp"), name_field = "TMU_NAME"),
       list(path = file.path(kanchan_dir, "final_tal_13corrid_may2026_dd.shp"), name_field = "NAME_")
     ),
-    boundary_file = file.path(kanchan_dir, "talb_dd.shp"),
+    boundary_file = file.path(nepal_dir, "talb_dd.shp"),
     buffer_m = 50000,
     resample_fact = NULL
   ),
@@ -269,32 +270,45 @@ landscapes <- list(
     buffer_m = 50000,
     resample_fact = NULL
   ),
-  Sabah_Begahak = list(
-    name = "Sabah_Begahak",
+  # Corridors are nodes here (same pattern as SOKNOT/Kanchan_UK), not the 59
+  # core habitat patches the corridors connect. corridorID values (e.g.
+  # "1_13") reference the pair of core-patch IDs each corridor links --
+  # prioritization_core_areas.shp has those patches, but a corrupted record
+  # (see boundary_file note below) means it isn't used. Source CRS is South
+  # America Albers Equal Area Conic, reprojected to WGS84 by
+  # load_nodes()/derive_study_area() like every other landscape.
+  PACHA = list(
+    name = "PACHA",
     node_files = list(
-      list(path = file.path(sabah_extracted_dir, "begahak_ecological_corridor", "Begahak Ecological Corridor.shp"), name_field = NULL)
+      list(path = file.path(pacha_dir, "extracted", "PACHA_corridors_with_scores.shp"), name_field = "corridorID")
     ),
-    boundary_file = NULL,  # no dedicated boundary for this sub-project -- derived from node union
+    boundary_file = NULL,  # prioritization_core_areas.shp has a corrupted record
+                            # (invalid geometry type code on its last feature) --
+                            # falls back to deriving the study area from node union,
+                            # same as the Sabah sub-projects below.
     buffer_m = 50000,
     resample_fact = NULL
   ),
-  Sabah_SDGuthrie = list(
-    name = "Sabah_SDGuthrie",
+  # All three former sub-projects (Begahak, SD Guthrie, Softwoods/KLK) pooled
+  # into one connected Sabah landscape per your call, rather than run
+  # separately. Boundary is the union of the two relevant named landscape
+  # boundaries (Tawau-Kunak + Tabin, adjacent to each other) -- NOT
+  # Sabah_extracted/sabah_boundary/"sabah boundary.shp", which is the entire
+  # Malaysian state (~74,000 km^2) and would massively over-extend the study
+  # area beyond these specific corridors.
+  Sabah = list(
+    name = "Sabah",
     node_files = list(
+      list(path = file.path(sabah_extracted_dir, "begahak_ecological_corridor", "Begahak Ecological Corridor.shp"), name_field = NULL),
       list(path = file.path(sabah_extracted_dir, "sd_guthrie_corridors", "SD Guthrie Corridor 1.shp"), name_field = NULL),
-      list(path = file.path(sabah_extracted_dir, "sd_guthrie_corridors", "SD Guthrie Corridor 2.shp"), name_field = "RV_NAME")
-    ),
-    boundary_file = NULL,
-    buffer_m = 50000,
-    resample_fact = NULL
-  ),
-  Sabah_SoftwoodsKLK = list(
-    name = "Sabah_SoftwoodsKLK",
-    node_files = list(
+      list(path = file.path(sabah_extracted_dir, "sd_guthrie_corridors", "SD Guthrie Corridor 2.shp"), name_field = "RV_NAME"),
       list(path = file.path(sabah_extracted_dir, "sabah_softwoods_corridor", "Sabah Softwoods Corridor.shp"), name_field = NULL),
       list(path = file.path(sabah_extracted_dir, "klk_bukit_tabin", "KLK_Bukit Tabin.shp"), name_field = NULL)
     ),
-    boundary_file = NULL,
+    boundary_file = c(
+      file.path(sabah_extracted_dir, "landscape_boundaries", "Tawau-Kunak landscape.shp"),
+      file.path(sabah_extracted_dir, "landscape_boundaries", "Tabin landscape.shp")
+    ),
     buffer_m = 50000,
     resample_fact = NULL
   )
