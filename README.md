@@ -12,21 +12,50 @@ surface, no NDVI/mixed-effects model).
   replication run. Full method notes and known deviations from the
   published paper are documented in the header comment of the script.
 - **`PAI_WWF_workflow.R`** -- generalized version for WWF landscape
-  shapefiles (Nepal TAL, Kanchan_UK TAL corridors, SOKNOT, Sabah sub-projects).
-  Same Steps 3-8 and 10-11 logic as the replication script, parameterized
-  per landscape instead of hardcoded to South Africa. See its header comment
-  for the specific per-landscape decisions (node definitions, CRS handling,
-  HFP source).
+  shapefiles. Currently covers Nepal_TAL (incl. Kanchan_UK + India-side TAL
+  corridors), SOKNOT, PACHA, Sabah, Carpathian, three India landscapes
+  (BHL, CentralIndia, WICL), and KAZA. Same Steps 3-8 and 10-11 logic as the
+  replication script, parameterized per landscape instead of hardcoded to
+  South Africa. Circuitscape nodes are always real protected areas (a
+  bespoke curated PA layer where the landscape ships one, otherwise
+  extracted from local WDPA data); corridor/barrier layers are burned into
+  the resistance surface as low/high resistance context instead of being
+  used as nodes. See its header comment for the specific per-landscape
+  decisions (node sourcing, CRS handling, HFP source) and known data-quality
+  caveats.
 - **`PAI_Calculation_Manual.md`** -- the source method manual both scripts
   implement (Part B: R Workflow).
 
 ## Prerequisites
 
-**R packages:** `sf`, `terra`, `lwgeom`, `elevatr`, `progress`
+**R packages:** `sf`, `terra`, `lwgeom`, `elevatr`, `progress` -- these link
+against system GDAL/GEOS/PROJ libraries (on macOS, `brew install gdal geos
+proj` before installing the R packages covers this).
 
 **Julia + Circuitscape** (Step 9 in both scripts runs outside R):
 1. Install Julia: https://julialang.org/downloads/
 2. In a Julia session: `using Pkg; Pkg.add("Circuitscape")`
+
+**Network access** -- `elevatr::get_elev_raster()` (the slope step) downloads
+DEM tiles on the fly; it won't work fully offline.
+
+## Setting up on a new machine
+
+This repo is only the scripts (~5 files, tracked in git). Everything else --
+WDPA shapefiles, HFP rasters, WWF landscape shapefiles, generated outputs --
+lives locally, is gitignored, and is currently ~39 GB (`hfp/` ~19 GB,
+`WDPA_Aug2026_Public_shp/` ~10 GB, the rest a few GB). `git clone` alone gets
+you none of that -- you need to:
+
+1. Copy the whole local folder (not just `git clone`) to the new machine --
+   AirDrop/external drive is far more practical than cloud sync at this
+   size.
+2. Put it at the **same path** the scripts expect: `~/Desktop/ConnectivityWork`.
+   Both scripts hardcode `base_dir <- path.expand("~/Desktop/ConnectivityWork")`
+   near the top -- if the folder lands anywhere else, edit that line (and
+   any other path variables near it) to match.
+3. Install R + the packages above, Julia + Circuitscape.jl, and confirm
+   network access for the DEM download step.
 
 ## Data this repo does NOT include
 
@@ -37,9 +66,9 @@ place it locally, matching the paths each script's header sets up
 
 | Data | Source | Used by |
 |---|---|---|
-| WDPA (World Database on Protected Areas) shapefiles | https://www.protectedplanet.net/en/thematic-areas/wdpa | `PAI_replication_workflow.R` |
+| WDPA (World Database on Protected Areas) shapefiles | https://www.protectedplanet.net/en/thematic-areas/wdpa | both scripts -- `PAI_replication_workflow.R`'s whole PA set, and `PAI_WWF_workflow.R`'s node extraction for any landscape without a bespoke PA layer (SOKNOT, Sabah, Carpathian, India, KAZA) |
 | Human Footprint Index (global annual, Mollweide 1km) | https://figshare.com/articles/figure/An_annual_global_terrestrial_Human_Footprint_dataset_from_2000_to_2018/16571064 | both scripts |
-| WWF landscape shapefiles (Nepal TAL, Kanchan_UK, SOKNOT, Sabah) | WWF-internal -- request from project contact | `PAI_WWF_workflow.R` |
+| WWF landscape shapefiles (Nepal TAL, Kanchan_UK, SOKNOT, PACHA, Sabah, Carpathian, India, KAZA) | WWF-internal -- request from project contact | `PAI_WWF_workflow.R` |
 
 ## Running
 
@@ -61,5 +90,32 @@ place it locally, matching the paths each script's header sets up
   or run through `path.expand()` in R first.
 - Some source shapefiles have invalid geometries (self-intersecting
   edges) that fail under R's s2 geometry engine during `st_union()`.
-  `derive_study_area()` in the WWF script runs `st_make_valid()` on
-  boundary geometries before unioning to handle this.
+  `load_features()`/`derive_study_area()` in the WWF script run
+  `st_make_valid()` before unioning/using geometries to handle this.
+- A shapefile can have records with corrupted per-record geometry-type
+  headers that GDAL doesn't surface at `st_read()` time -- only later, when
+  a call that reprojects/revalidates the whole object in one batch (e.g.
+  `st_transform()` + `st_make_valid()` together) triggers GDAL to recheck
+  its accumulated internal error state (hit on Carpathian's
+  `CG_enetwork_final_clip.shp`, 148 of 1439 records). `load_features()`
+  falls back to `chunked_read_transform()`, which re-queries the file in
+  smaller batches via fresh OGR SQL `LIMIT`/`OFFSET` reads -- this sidesteps
+  whatever batched-processing state trips the failure and recovers records
+  a single full-object read+reproject can't.
+- `st_minimum_rotated_rectangle()` "does not work correctly for
+  longitude/latitude data" (GDAL's own warning) and can produce a
+  malformed/undersized envelope on scattered geographic-CRS input --
+  confirmed on India_CentralIndia's 27 scattered corridor polygons, where
+  it caused the WDPA node-discovery query to miss real, obviously-relevant
+  PAs. `derive_study_area()`/`derive_wdpa_query_area()`'s no-boundary
+  fallback uses a plain bbox instead.
+- **The local WDPA copy has very sparse coverage for India specifically**
+  -- confirmed only 63 polygon + 27 point records nationwide (`ISO3='IND'`)
+  vs. 1,729 polygon records for South Africa alone in the same dataset.
+  None of the reserves India's own corridor files name (Kanha, Pench,
+  Bandhavgarh, Satpura) appear in it at all. This matches a well-documented
+  real-world restriction: India does not share precise protected-area
+  boundaries in the public WDPA release. The India_BHL/India_CentralIndia/
+  India_WICL landscapes in `PAI_WWF_workflow.R` run, but their discovered
+  node sets aren't trustworthy until a proper India PA boundary source
+  (e.g. WII/MoEFCC data) is substituted -- unresolved as of 2026-08-25.
