@@ -14,7 +14,8 @@ surface, no NDVI/mixed-effects model).
 - **`PAI_WWF_workflow.R`** -- generalized version for WWF landscape
   shapefiles. Currently covers Nepal_TAL (incl. Kanchan_UK + India-side TAL
   corridors), SOKNOT, PACHA, Sabah, Carpathian, three India landscapes
-  (BHL, CentralIndia, WICL), and KAZA. Same Steps 3-8 and 10-11 logic as the
+  (BHL, CentralIndia, WICL), KAZA, and SEKA (Sebangau Katingan Landscape,
+  Central Kalimantan). Same Steps 3-8 and 10-11 logic as the
   replication script, parameterized per landscape instead of hardcoded to
   South Africa. Circuitscape nodes are always real protected areas (a
   bespoke curated PA layer where the landscape ships one, otherwise

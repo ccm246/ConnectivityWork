@@ -541,6 +541,7 @@ india_bhl_dir <- file.path(wwf_dir, "India", "BHL")
 india_wicl_dir <- file.path(wwf_dir, "India", "WICL")
 kaza_dir <- file.path(wwf_dir, "kaza")
 kaza_corridors_dir <- file.path(kaza_dir, "kazacorridors")
+koridor_seka_dir <- file.path(wwf_dir, "Koridor SEKA")
 
 # .kmz files are zip archives -- GDAL's KML driver needs an explicit
 # /vsizip/{archive}/member.kml path (both confirmed .kmz inputs below package
@@ -709,6 +710,24 @@ landscapes <- list(
       list(path = file.path(kaza_corridors_dir, "Wildlife_corridors_IRDNC.shp"), name_field = "ALT_NAME")
     ),
     boundary_file = file.path(kaza_dir, "kaza_boundary_2014.shp"),
+    buffer_m = 50000,
+    resample_fact = NULL
+  ),
+  # New landscape (SEKA -- Sebangau Katingan Landscape, Central Kalimantan,
+  # Indonesian Borneo). No bespoke PA layer or boundary file ships here --
+  # nodes come from WDPA within a buffered envelope of the corridor files
+  # (same no-boundary fallback as the 3 India landscapes/PACHA). Both
+  # corridor files geographically overlap (confirmed: RB_164's extent nests
+  # inside Ketentuan_Khusus_Migrasi_Satwa's, both around 112.9-113.6E,
+  # -1.9--0.5N) and become low-resistance context.
+  SEKA = list(
+    name = "SEKA",
+    pa_files = NULL,
+    corridor_files = list(
+      list(path = file.path(koridor_seka_dir, "Ketentuan_Khusus_Migrasi_Satwa.shp"), name_field = "Locus_New"),
+      list(path = file.path(koridor_seka_dir, "RB_164.shp"), name_field = NULL)
+    ),
+    boundary_file = NULL,
     buffer_m = 50000,
     resample_fact = NULL
   )
