@@ -150,16 +150,21 @@ dir.create(out_root, showWarnings = FALSE)
 ##############################################################################
 
 # Some inputs (confirmed on Carpathian's CG_enetwork_final_clip.shp: 148 of
-# 1439 records) have per-record geometry-type headers GDAL can't parse. This
-# does NOT surface as an error (or even a warning we can catch) at st_read()
-# time -- st_read() returns all rows successfully -- it only surfaces once a
-# later call that reprojects/revalidates the WHOLE object in one batch (e.g.
-# st_transform() + st_make_valid() together) triggers GDAL to recheck its
-# accumulated internal error state. Critically, re-querying the same file in
-# smaller batches via fresh OGR SQL LIMIT/OFFSET reads sidesteps whatever
-# batched-processing state trips this -- tested down to individual records
-# on the Carpathian file and it recovered all 1439 with zero unrecoverable
-# drops, just slower (bisecting per-record took ~950s; 100-row chunks with
+# 1439 records) have per-record geometry-type headers GDAL can't parse. On
+# the GDAL/sf version this was first debugged against, this did NOT surface
+# as an error at st_read() time -- st_read() returned all rows successfully,
+# and it only surfaced once a later call that reprojects/revalidates the
+# WHOLE object in one batch (e.g. st_transform() + st_make_valid() together)
+# triggered GDAL to recheck its accumulated internal error state. On a
+# different GDAL version (confirmed on PACHA's prioritization_core_areas.shp,
+# "Unrecognized geometry type code '11528'"), the SAME class of corrupted
+# record instead throws immediately at st_read() time -- so both the read
+# and the transform/validate step below are wrapped in tryCatch, not just
+# the latter. Critically, re-querying the same file in smaller batches via
+# fresh OGR SQL LIMIT/OFFSET reads sidesteps whatever batched-processing
+# state trips this either way -- tested down to individual records on the
+# Carpathian file and it recovered all 1439 with zero unrecoverable drops,
+# just slower (bisecting per-record took ~950s; 100-row chunks with
 # bisection only as a fallback for a chunk that still fails took ~37s).
 chunked_read_transform <- function(path, target_crs = 4326, chunk_size = 100) {
   lyr <- st_layers(path)
@@ -169,7 +174,8 @@ chunked_read_transform <- function(path, target_crs = 4326, chunk_size = 100) {
 
   safe_read_transform <- function(offset, limit) {
     q <- sprintf('SELECT * FROM "%s" LIMIT %d OFFSET %d', layer_name, limit, offset)
-    x <- st_read(path, query = q, quiet = TRUE)
+    x <- tryCatch(st_read(path, query = q, quiet = TRUE), error = function(e) NULL)
+    if (is.null(x)) return(NULL)
     tryCatch(st_make_valid(st_transform(x, target_crs)), error = function(e) NULL)
   }
   read_valid_chunk <- function(offset, limit) {
@@ -204,8 +210,11 @@ chunked_read_transform <- function(path, target_crs = 4326, chunk_size = 100) {
 # that otherwise silently break downstream rasterize/union calls.
 load_features <- function(file_specs) {
   parts <- lapply(file_specs, function(spec) {
-    x <- st_read(spec$path, quiet = TRUE)
-    x <- tryCatch(st_make_valid(st_transform(x, 4326)), error = function(e) NULL)
+    # Read + transform + validate wrapped as one tryCatch, not just the
+    # transform/validate step -- see chunked_read_transform()'s comment:
+    # the same class of corrupted-geometry record can throw at st_read()
+    # time on some GDAL versions, not just later at transform time.
+    x <- tryCatch(st_make_valid(st_transform(st_read(spec$path, quiet = TRUE), 4326)), error = function(e) NULL)
     if (is.null(x)) x <- chunked_read_transform(spec$path, target_crs = 4326)
     if (!is.null(spec$name_field) && spec$name_field %in% names(x)) {
       node_name <- as.character(x[[spec$name_field]])
