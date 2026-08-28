@@ -22,7 +22,27 @@ surface, no NDVI/mixed-effects model).
   the resistance surface as low/high resistance context instead of being
   used as nodes. See its header comment for the specific per-landscape
   decisions (node sourcing, CRS handling, HFP source) and known data-quality
-  caveats.
+  caveats. Multi-year (2000-2018 every 3 years, always with corridors/all
+  context): outputs land at `WWF_PAI_outputs/<landscape>/` for
+  year-invariant static prep (nodes, study area, slope, corridor/barrier
+  masks) and `WWF_PAI_outputs/<landscape>/<year>/` per year. Resumable --
+  safe to just rerun after any interruption (including Julia's Step 9, and
+  including an OS-level OOM kill), already-completed work is skipped
+  automatically. Requires per-year HFP rasters at
+  `hfp_by_year/hfp<year>.tif` (same figshare source as `hfp2018.tif` below).
+- **`pai_wwf_workflow_2018.R`** -- single-year (2018) variant of the WWF
+  script, with a `use_corridors` toggle near the top (flip it and rerun to
+  produce a "with corridors" vs "without corridors" comparison for 2018;
+  barriers are always applied either way, only the corridor discount is
+  toggled). Outputs land at `WWF_PAI_outputs_2018_corridors/` or
+  `WWF_PAI_outputs_2018_nocorridors/` depending on the toggle, so both runs
+  coexist.
+- **`corridor_resistance_trends.R`** -- standalone analysis on top of
+  `PAI_WWF_workflow.R`'s multi-year output tree: mean underlying (pre-
+  corridor-discount) HFP+slope resistance per individual corridor polygon,
+  per year, from each landscape's `corridors.shp` +
+  `<year>/resistance_preContext.tif`. Doesn't need Step 9/Circuitscape to
+  have run. Writes `WWF_PAI_outputs/corridor_resistance_trends.csv`.
 - **`PAI_Calculation_Manual.md`** -- the source method manual both scripts
   implement (Part B: R Workflow).
 

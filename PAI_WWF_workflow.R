@@ -124,6 +124,18 @@ base_dir <- path.expand("~/Desktop/ConnectivityWork")
 wwf_dir  <- file.path(base_dir, "WWF_shapefiles")
 sabah_extracted_dir <- file.path(wwf_dir, "Sabah_extracted")  # extracted from the .ppkx
 hfp_global_path <- file.path(base_dir, "hfp2018.tif")  # global 1km mosaic, NOT the SA-only hfp/2020 tiles
+
+# Multi-year support: `years` are the HFP years to run every landscape
+# against (figshare's annual global HFP product covers 2000-2018; going
+# past 2018 needs a different/newer source). `hfp_global_path` above is
+# kept as the reference-year raster -- used as a grid template in the
+# static prep phase (see prep_landscape_static()) and as the source for
+# migrate_to_year_layout(). Per-year rasters must be placed at
+# hfp_by_year/hfp<year>.tif before running Steps 1-8 for that year.
+years <- seq(2000, 2018, by = 3)  # 2000 2003 2006 2009 2012 2015 2018
+hfp_year_dir <- file.path(base_dir, "hfp_by_year")
+hfp_year_path <- function(year) file.path(hfp_year_dir, sprintf("hfp%d.tif", year))
+
 wdpa_polygon_files <- file.path(base_dir, "WDPA_Aug2026_Public_shp",
                                  paste0("part", 1:3),
                                  "WDPA_Aug2026_Public_shp-polygons.shp")  # ~307K features total, used by extract_wdpa_pas()
@@ -290,112 +302,124 @@ derive_wdpa_query_area <- function(corridors, boundary_path = NULL, buffer_m = 5
   st_sf(geometry = st_buffer(base_geom, dist = buffer_m, endCapStyle = "FLAT"))
 }
 
-# Steps 3-6 from the original script: HFP mosaic -> permeability -> resistance
-# -> slope adjustment -> corridor/barrier context burn-in -> optional
-# coarsening. Parameterized by study area and an optional aggregation factor
-# instead of hardcoded to South Africa.
-#
-# corridor_polys/barrier_polys (both optional sf polygon layers) implement
-# the corridors-are-context-not-nodes fix: wherever a corridor polygon
-# overlaps the grid, resistance is scaled down by corridor_factor (default
-# 0.1, i.e. a 90% reduction, preserving the underlying HFP-derived spatial
-# variation rather than flattening it to a constant); wherever a barrier
-# polygon overlaps, resistance is scaled up by barrier_factor (default 10)
-# -- applied AFTER the corridor step so a barrier crossing a corridor still
-# reads as a barrier. Both are burned in before any resample_fact
-# aggregation so a coarsened cell's mean reflects the burn-in correctly.
-build_resistance_surface <- function(study_area_sf, out_dir, resample_fact = NULL,
-                                      corridor_polys = NULL, barrier_polys = NULL,
-                                      corridor_factor = 0.1, barrier_factor = 10) {
-  study_area_vect <- vect(study_area_sf)
-
-  # Single global 1km GeoTIFF (Mollweide), not a tile mosaic -- rast() opens
-  # it lazily (disk-backed), so crop() below only reads the small windowed
-  # portion needed for this landscape, not the full 2.36GB file.
-  hfp_global <- rast(hfp_global_path)
-  hfp_clip <- crop(hfp_global, project(study_area_vect, crs(hfp_global))) |>
-    mask(project(study_area_vect, crs(hfp_global)))
-  hfp_clip <- project(hfp_clip, "EPSG:4326")
-
-  study_area_bbox <- st_bbox(study_area_sf)
-  loc_df <- data.frame(x = c(study_area_bbox["xmin"], study_area_bbox["xmax"]),
-                        y = c(study_area_bbox["ymin"], study_area_bbox["ymax"]))
-  dem <- get_elev_raster(locations = loc_df, prj = st_crs(study_area_sf)$wkt, z = 9, clip = "bbox")
-  dem <- rast(dem)
-  slope <- terrain(dem, v = "slope", unit = "degrees")
-  slope_clip <- crop(slope, study_area_vect) |> mask(study_area_vect)
-  slope_resampled <- resample(slope_clip, hfp_clip, method = "bilinear")
-
-  # *** Same caveat as the original script: single-variable HFI power-law
-  # shortcut, not the paper's full HFI+NDVI mixed-effects model. ***
-  # hfp_min/hfp_max must come from hfp_adj (post zero-substitution), not the
-  # raw clip -- a genuine 0 in the raw data makes hfp_min^(-0.014) = Inf,
-  # which collapses permeability (and hence resistance_final) to a flat
-  # constant with no error. Hit this with PACHA's real zero-HFP pixels.
-  hfp_adj <- app(hfp_clip, fun = function(x) ifelse(x == 0, 0.1, x))
-  hfp_min <- global(hfp_adj, "min", na.rm = TRUE)[1, 1]
-  hfp_max <- global(hfp_adj, "max", na.rm = TRUE)[1, 1]
-  permeability <- app(hfp_adj, fun = function(x) {
-    (x^(-0.014) - hfp_max^(-0.014)) / (hfp_min^(-0.014) - hfp_max^(-0.014))
-  })
-  resistance_raw <- 1 - permeability
-  resistance_noZero <- app(resistance_raw, fun = function(x) ifelse(x == 0, 0.0001, x))
-
-  slope_max <- global(slope_resampled, "max", na.rm = TRUE)[1, 1]
-  resistance_slopeAdj <- resistance_noZero^(1 - (slope_resampled / slope_max))
-
-  # Corridor/barrier context burn-in. rasterize() with fun="length" (touches)
-  # would double-count overlapping features, so mask to a plain 0/1 presence
-  # raster via a dummy field instead.
-  burn_in_mask <- function(polys_sf, template) {
-    polys_vect <- project(vect(st_union(st_geometry(polys_sf))), crs(template))
-    presence <- rasterize(polys_vect, template, field = 1, background = 0)
-    presence == 1
-  }
-  if (!is.null(corridor_polys) && nrow(corridor_polys) > 0) {
-    corridor_mask <- burn_in_mask(corridor_polys, resistance_slopeAdj)
-    resistance_slopeAdj <- ifel(corridor_mask, resistance_slopeAdj * corridor_factor, resistance_slopeAdj)
-  }
-  if (!is.null(barrier_polys) && nrow(barrier_polys) > 0) {
-    barrier_mask <- burn_in_mask(barrier_polys, resistance_slopeAdj)
-    resistance_slopeAdj <- ifel(barrier_mask, resistance_slopeAdj * barrier_factor, resistance_slopeAdj)
-  }
-
-  if (!is.null(resample_fact)) {
-    resistance_final <- project(resistance_slopeAdj, "ESRI:54009")
-    resistance_final <- aggregate(resistance_final, fact = resample_fact, fun = "mean")
-  } else {
-    resistance_final <- resistance_slopeAdj
-  }
-
-  writeRaster(resistance_final, file.path(out_dir, "resistance_final.tif"), overwrite = TRUE)
-  resistance_final
+# Corridor/barrier context burn-in helper, shared by the static prep phase
+# below. rasterize() with fun="length" (touches) would double-count
+# overlapping features, so mask to a plain 0/1 presence raster via a dummy
+# field instead.
+burn_in_mask <- function(polys_sf, template) {
+  polys_vect <- project(vect(st_union(st_geometry(polys_sf))), crs(template))
+  presence <- rasterize(polys_vect, template, field = 1, background = 0)
+  presence == 1
 }
 
-# Step 7: rasterize node polygons onto the resistance grid. Includes the CRS
-# fix from the South Africa run -- rasterize() does not reproject its inputs,
-# so if resample_fact reprojected resistance_final to Mollweide, nodes must
-# be reprojected to match before rasterizing, or you silently get an all-NA
-# raster with no error.
-rasterize_nodes <- function(nodes, resistance_final, out_dir) {
+# Step 7: rasterize node polygons onto a template raster grid, and export
+# both the raster point layer and the ASCII grid Circuitscape needs
+# (point_file). Run once per landscape in the static phase -- node locations
+# don't depend on HFP year, and the ASCII output is shared across every
+# year's pai_config.ini (see export_circuitscape_year()). Includes the CRS
+# fix from the South Africa run -- rasterize() does not reproject its
+# inputs, so nodes must be reprojected to match the template CRS before
+# rasterizing, or you silently get an all-NA raster with no error.
+rasterize_nodes <- function(nodes, template, out_dir) {
   nodes_pts <- st_point_on_surface(nodes)
-  nodes_pts_for_raster <- project(vect(nodes_pts), crs(resistance_final))
-  pa_raster <- rasterize(nodes_pts_for_raster, resistance_final, field = "PA_ID")
+  nodes_pts_for_raster <- project(vect(nodes_pts), crs(template))
+  pa_raster <- rasterize(nodes_pts_for_raster, template, field = "PA_ID")
   writeRaster(pa_raster, file.path(out_dir, "pa_centroids.tif"), overwrite = TRUE)
+  writeRaster(pa_raster, file.path(out_dir, "pa_centroids.asc"), filetype = "AAIGrid",
+              overwrite = TRUE, NAflag = -9999)
   st_write(nodes_pts, file.path(out_dir, "nodes.shp"), delete_layer = TRUE, quiet = TRUE)
   write.csv(st_drop_geometry(nodes_pts), file.path(out_dir, "PA_ID_lookup.csv"), row.names = FALSE)
   pa_raster
 }
 
-# Steps 8-9 setup: export ASCII grids + write the Circuitscape ini. Does NOT
-# run Julia -- see run_all_circuitscape.jl (written below) for that, which
-# loops over every landscape's ini file in one Julia session and explicitly
-# captures + saves each result (avoiding the `ans`-gets-cleared problem from
-# the South Africa run).
-export_circuitscape <- function(resistance_final, pa_raster, out_dir) {
-  writeRaster(resistance_final, file.path(out_dir, "resistance.asc"), filetype = "AAIGrid",
-              overwrite = TRUE, NAflag = -9999)
-  writeRaster(pa_raster, file.path(out_dir, "pa_centroids.asc"), filetype = "AAIGrid",
+# Everything about a landscape that does NOT depend on HFP year: nodes,
+# corridor/barrier context, study area, and slope (DEM download + terrain()
+# derivation, the slowest and only network-dependent step in the whole
+# pipeline). Run once per landscape; the returned products are reused for
+# every year in prep_landscape_year() below, instead of being recomputed
+# once per year for no benefit.
+#
+# Uses hfp_global_path (the reference year, currently 2018) ONLY as a grid
+# template for resample()/rasterize() alignment -- never for its actual
+# permeability values, which are computed per year. This assumes every
+# year's HFP raster shares the same grid (resolution/extent/CRS) as the
+# reference year, which holds for this annual global product (same
+# production pipeline re-run per year, just different underlying values).
+prep_landscape_static <- function(cfg) {
+  message("=== Prepping landscape (static): ", cfg$name, " ===")
+  out_dir <- file.path(out_root, cfg$name)
+  dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+
+  corridors <- if (!is.null(cfg$corridor_files)) load_features(cfg$corridor_files) else NULL
+  barriers  <- if (!is.null(cfg$barrier_files))  load_features(cfg$barrier_files)  else NULL
+  # Written for corridor_resistance_trends.R -- individual corridor polygon
+  # identity (node_name/PA_ID) isn't preserved by corridor_mask.tif, which
+  # is a flattened 0/1 presence raster.
+  if (!is.null(corridors) && nrow(corridors) > 0) {
+    st_write(corridors, file.path(out_dir, "corridors.shp"), delete_layer = TRUE, quiet = TRUE)
+  }
+
+  # Nodes are real PAs: a bespoke curated layer where one exists, otherwise
+  # extracted from WDPA within the landscape's boundary (or, lacking a
+  # boundary file, within a buffered envelope of its corridors).
+  nodes <- if (!is.null(cfg$pa_files)) {
+    load_features(cfg$pa_files)
+  } else {
+    query_area <- derive_wdpa_query_area(corridors, cfg$boundary_file, cfg$buffer_m %||% 50000)
+    extract_wdpa_pas(query_area)
+  }
+  message(nrow(nodes), " real PA node(s) loaded for ", cfg$name)
+  if (nrow(nodes) < 2) {
+    stop(cfg$name, ": only ", nrow(nodes), " node(s) -- Circuitscape needs at least 2 to compute isolation.")
+  }
+
+  study_area <- derive_study_area(nodes, cfg$boundary_file, cfg$buffer_m %||% 50000)
+  st_write(study_area, file.path(out_dir, "study_area.shp"), delete_layer = TRUE, quiet = TRUE)
+  study_area_vect <- vect(study_area)
+
+  # Reference-year HFP raster, used only as a grid template here (crop/mask/
+  # reproject exactly as before, minus the actual permeability math, which
+  # is year-specific -- see prep_landscape_year()).
+  hfp_global <- rast(hfp_global_path)
+  hfp_template <- crop(hfp_global, project(study_area_vect, crs(hfp_global))) |>
+    mask(project(study_area_vect, crs(hfp_global)))
+  hfp_template <- project(hfp_template, "EPSG:4326")
+
+  study_area_bbox <- st_bbox(study_area)
+  loc_df <- data.frame(x = c(study_area_bbox["xmin"], study_area_bbox["xmax"]),
+                        y = c(study_area_bbox["ymin"], study_area_bbox["ymax"]))
+  dem <- get_elev_raster(locations = loc_df, prj = st_crs(study_area)$wkt, z = 9, clip = "bbox")
+  dem <- rast(dem)
+  slope <- terrain(dem, v = "slope", unit = "degrees")
+  slope_clip <- crop(slope, study_area_vect) |> mask(study_area_vect)
+  slope_resampled <- resample(slope_clip, hfp_template, method = "bilinear")
+  slope_max <- global(slope_resampled, "max", na.rm = TRUE)[1, 1]
+  writeRaster(slope_resampled, file.path(out_dir, "slope_resampled.tif"), overwrite = TRUE)
+
+  corridor_mask <- if (!is.null(corridors) && nrow(corridors) > 0) burn_in_mask(corridors, hfp_template) else NULL
+  barrier_mask  <- if (!is.null(barriers)  && nrow(barriers)  > 0) burn_in_mask(barriers,  hfp_template) else NULL
+  if (!is.null(corridor_mask)) writeRaster(corridor_mask, file.path(out_dir, "corridor_mask.tif"), overwrite = TRUE)
+  if (!is.null(barrier_mask))  writeRaster(barrier_mask,  file.path(out_dir, "barrier_mask.tif"),  overwrite = TRUE)
+
+  pa_raster <- rasterize_nodes(nodes, hfp_template, out_dir)
+
+  message(cfg$name, " static prep ready.")
+  list(nodes = nodes, study_area = study_area, hfp_template = hfp_template,
+       slope_resampled = slope_resampled, slope_max = slope_max,
+       corridor_mask = corridor_mask, barrier_mask = barrier_mask,
+       pa_raster = pa_raster)
+}
+
+# Steps 8-9 setup for one (landscape, year): export this year's resistance
+# ASCII grid + write the Circuitscape ini. point_file references the
+# landscape-level pa_centroids.asc (shared across years, written once by
+# rasterize_nodes() in prep_landscape_static()) -- Circuitscape's ini keys
+# don't require habitat_file/point_file to be co-located, so there's no
+# need to duplicate that raster into every year's folder. Does NOT run
+# Julia -- see run_all_circuitscape.jl (written below), which loops over
+# every (landscape, year) pair in one Julia session.
+export_circuitscape_year <- function(resistance_final, pa_raster, static_dir, year_dir) {
+  writeRaster(resistance_final, file.path(year_dir, "resistance.asc"), filetype = "AAIGrid",
               overwrite = TRUE, NAflag = -9999)
   stopifnot(identical(dim(resistance_final), dim(pa_raster)))
 
@@ -414,44 +438,89 @@ point_file = %s/pa_centroids.asc
 [Output options]
 write_cur_maps = False
 output_file = %s/pai_results
-', out_dir, out_dir, out_dir)
-  writeLines(ini_content, file.path(out_dir, "pai_config.ini"))
+', year_dir, static_dir, year_dir)
+  writeLines(ini_content, file.path(year_dir, "pai_config.ini"))
 }
 
-# Prep pipeline for one landscape: Steps 1-8. Returns the node set (needed
-# later for Step 10/11) and writes everything else to out_dir.
-prep_landscape <- function(cfg) {
-  message("=== Prepping landscape: ", cfg$name, " ===")
-  out_dir <- file.path(out_root, cfg$name)
-  dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+# Year-dependent prep (Steps 4-6 + 8-9 setup) for one (landscape, year)
+# pair: HFP mosaic -> permeability -> resistance -> slope adjustment
+# (reusing static$slope_resampled/slope_max) -> corridor/barrier burn-in
+# (reusing static's masks) -> optional coarsening -> export. Writes to
+# out_root/<name>/<year>/. Skips immediately if that pair's pai_config.ini
+# already exists, so rerunning the full script after an interruption
+# doesn't redo finished work.
+#
+# corridor_factor/barrier_factor implement the corridors-are-context-not-
+# nodes fix: wherever a corridor polygon overlaps the grid, resistance is
+# scaled down by corridor_factor (default 0.1, i.e. a 90% reduction,
+# preserving the underlying HFP-derived spatial variation rather than
+# flattening it to a constant); wherever a barrier polygon overlaps,
+# resistance is scaled up by barrier_factor (default 10) -- applied AFTER
+# the corridor step so a barrier crossing a corridor still reads as a
+# barrier. Both are burned in before any resample_fact aggregation so a
+# coarsened cell's mean reflects the burn-in correctly.
+prep_landscape_year <- function(cfg, year, static, corridor_factor = 0.1, barrier_factor = 10) {
+  year_dir <- file.path(out_root, cfg$name, as.character(year))
+  dir.create(year_dir, showWarnings = FALSE, recursive = TRUE)
+  if (file.exists(file.path(year_dir, "pai_config.ini"))) {
+    message(cfg$name, " ", year, ": already prepped, skipping.")
+    return(invisible(NULL))
+  }
+  message("--- Prepping ", cfg$name, " ", year, " ---")
 
-  corridors <- if (!is.null(cfg$corridor_files)) load_features(cfg$corridor_files) else NULL
-  barriers  <- if (!is.null(cfg$barrier_files))  load_features(cfg$barrier_files)  else NULL
+  hfp_path <- hfp_year_path(year)
+  if (!file.exists(hfp_path)) {
+    stop(cfg$name, " ", year, ": missing HFP raster at ", hfp_path)
+  }
 
-  # Nodes are real PAs: a bespoke curated layer where one exists, otherwise
-  # extracted from WDPA within the landscape's boundary (or, lacking a
-  # boundary file, within a buffered envelope of its corridors).
-  nodes <- if (!is.null(cfg$pa_files)) {
-    load_features(cfg$pa_files)
+  study_area_vect <- vect(static$study_area)
+  hfp_global <- rast(hfp_path)
+  hfp_clip <- crop(hfp_global, project(study_area_vect, crs(hfp_global))) |>
+    mask(project(study_area_vect, crs(hfp_global)))
+  hfp_clip <- project(hfp_clip, "EPSG:4326")
+
+  # *** Same caveat as the original script: single-variable HFI power-law
+  # shortcut, not the paper's full HFI+NDVI mixed-effects model. ***
+  # hfp_min/hfp_max must come from hfp_adj (post zero-substitution), not the
+  # raw clip -- a genuine 0 in the raw data makes hfp_min^(-0.014) = Inf,
+  # which collapses permeability (and hence resistance_final) to a flat
+  # constant with no error. Hit this with PACHA's real zero-HFP pixels.
+  hfp_adj <- app(hfp_clip, fun = function(x) ifelse(x == 0, 0.1, x))
+  hfp_min <- global(hfp_adj, "min", na.rm = TRUE)[1, 1]
+  hfp_max <- global(hfp_adj, "max", na.rm = TRUE)[1, 1]
+  permeability <- app(hfp_adj, fun = function(x) {
+    (x^(-0.014) - hfp_max^(-0.014)) / (hfp_min^(-0.014) - hfp_max^(-0.014))
+  })
+  resistance_raw <- 1 - permeability
+  resistance_noZero <- app(resistance_raw, fun = function(x) ifelse(x == 0, 0.0001, x))
+
+  resistance_slopeAdj <- resistance_noZero^(1 - (static$slope_resampled / static$slope_max))
+
+  # Persisted pre-context-burn-in, for corridor_resistance_trends.R: the
+  # underlying HFP+slope resistance -- real landscape condition inside
+  # corridor polygons -- independent of the corridor_factor/barrier_factor
+  # discount applied below. Written before either burn-in step.
+  writeRaster(resistance_slopeAdj, file.path(year_dir, "resistance_preContext.tif"), overwrite = TRUE)
+
+  if (!is.null(static$corridor_mask)) {
+    resistance_slopeAdj <- ifel(static$corridor_mask, resistance_slopeAdj * corridor_factor, resistance_slopeAdj)
+  }
+  if (!is.null(static$barrier_mask)) {
+    resistance_slopeAdj <- ifel(static$barrier_mask, resistance_slopeAdj * barrier_factor, resistance_slopeAdj)
+  }
+
+  if (!is.null(cfg$resample_fact)) {
+    resistance_final <- project(resistance_slopeAdj, "ESRI:54009")
+    resistance_final <- aggregate(resistance_final, fact = cfg$resample_fact, fun = "mean")
   } else {
-    query_area <- derive_wdpa_query_area(corridors, cfg$boundary_file, cfg$buffer_m %||% 50000)
-    extract_wdpa_pas(query_area)
+    resistance_final <- resistance_slopeAdj
   }
-  message(nrow(nodes), " real PA node(s) loaded for ", cfg$name)
-  if (nrow(nodes) < 2) {
-    stop(cfg$name, ": only ", nrow(nodes), " node(s) -- Circuitscape needs at least 2 to compute isolation.")
-  }
+  writeRaster(resistance_final, file.path(year_dir, "resistance_final.tif"), overwrite = TRUE)
 
-  study_area <- derive_study_area(nodes, cfg$boundary_file, cfg$buffer_m %||% 50000)
-  st_write(study_area, file.path(out_dir, "study_area.shp"), delete_layer = TRUE, quiet = TRUE)
-
-  resistance_final <- build_resistance_surface(study_area, out_dir, cfg$resample_fact,
-                                                corridor_polys = corridors, barrier_polys = barriers)
-  pa_raster <- rasterize_nodes(nodes, resistance_final, out_dir)
-  export_circuitscape(resistance_final, pa_raster, out_dir)
-
-  message(cfg$name, " ready. Circuitscape ini at: ", file.path(out_dir, "pai_config.ini"))
-  invisible(nodes)
+  static_dir <- file.path(out_root, cfg$name)
+  export_circuitscape_year(resistance_final, static$pa_raster, static_dir, year_dir)
+  message(cfg$name, " ", year, " ready. Circuitscape ini at: ", file.path(year_dir, "pai_config.ini"))
+  invisible(NULL)
 }
 
 `%||%` <- function(a, b) if (is.null(a)) b else a
@@ -646,53 +715,122 @@ landscapes <- list(
 )
 
 ##############################################################################
-## Run Steps 1-8 for every landscape
+## One-time migration: adopt already-completed flat-layout Circuitscape
+## results (from before multi-year support existed) into the new per-year
+## layout, so they don't get needlessly recomputed. The only genuinely
+## expensive-to-redo product is the Circuitscape result itself (especially
+## Carpathian's, given how much RAM/time that solve took) -- everything
+## else (resistance_final.tif, pai_config.ini, nodes_with_PAI.shp, the map)
+## regenerates cheaply once Steps 1-8/10-11 below rerun under the new
+## layout, since static prep (DEM/slope/nodes) is cached and
+## prep_landscape_year()/run_all_circuitscape.jl both skip work that's
+## already done. NOT auto-run -- call manually, once, per landscape whose
+## out_root/<name>/ still has flat (pre-multi-year) result files sitting at
+## the landscape root, and spot-check the result:
+##   for (nm in c("Nepal_TAL", "SOKNOT", "PACHA", "Sabah", "KAZA",
+##                "India_BHL", "India_CentralIndia", "Carpathian")) {
+##     migrate_to_year_layout(nm)
+##   }
 ##############################################################################
-node_sets <- list()
-for (cfg in landscapes) {
-  node_sets[[cfg$name]] <- tryCatch(
-    prep_landscape(cfg),
-    error = function(e) { message("FAILED: ", cfg$name, " -- ", conditionMessage(e)); NULL }
-  )
+migrate_to_year_layout <- function(cfg_name, year = 2018) {
+  old_dir <- file.path(out_root, cfg_name)
+  year_dir <- file.path(old_dir, as.character(year))
+  dir.create(year_dir, showWarnings = FALSE, recursive = TRUE)
+  result_files <- list.files(old_dir, pattern = "^pai_results", full.names = TRUE)
+  file.rename(result_files, file.path(year_dir, basename(result_files)))
+  message(cfg_name, ": migrated ", length(result_files), " Circuitscape result file(s) for ", year,
+          " into ", year_dir)
 }
 
 ##############################################################################
-## Step 9: Run Circuitscape for all landscapes at once (in Julia)
+## Run Steps 1-8 for every landscape x year
 ##############################################################################
-# Writes a companion Julia script that loops over every landscape's
+node_sets <- list()
+static_cache <- list()
+for (cfg in landscapes) {
+  static <- tryCatch(
+    prep_landscape_static(cfg),
+    error = function(e) { message("STATIC FAILED: ", cfg$name, " -- ", conditionMessage(e)); NULL }
+  )
+  if (is.null(static)) next
+  static_cache[[cfg$name]] <- static
+  node_sets[[cfg$name]] <- static$nodes
+
+  for (year in years) {
+    tryCatch(
+      prep_landscape_year(cfg, year, static),
+      error = function(e) message("YEAR FAILED: ", cfg$name, " ", year, " -- ", conditionMessage(e))
+    )
+  }
+}
+
+##############################################################################
+## Step 9: Run Circuitscape for every landscape x year (in Julia)
+##############################################################################
+# Writes a companion Julia script that loops over every (landscape, year)
 # pai_config.ini, computes it, and immediately writes the result to disk --
 # avoiding the earlier problem where compute()'s return value only lived in
-# the REPL's `ans` and was lost on session restart.
+# the REPL's `ans` and was lost on session restart. Resumable by design: it
+# skips any pair whose result file already exists, and any whose config was
+# never written (static or per-year prep failed) -- safe to just rerun the
+# exact same script after an interruption. Note the try/catch below only
+# protects against Julia-level errors (bad config, malformed input); it
+# canNOT prevent an OS-level OOM kill, which still takes down the whole
+# process regardless. What recovers from that case is the skip-if-done
+# check -- rerunning afterward picks up exactly where it left off, with no
+# manual list-editing required.
+pairs_df <- do.call(rbind, lapply(names(landscapes), function(nm) {
+  data.frame(name = nm, year = years)
+}))
+pairs_julia <- paste0(
+  "[", paste0('("', pairs_df$name, '", ', pairs_df$year, ")", collapse = ", "), "]"
+)
+
 julia_script <- sprintf('
 using Circuitscape, DelimitedFiles
 
-landscapes = %s
+pairs = %s
 
-for name in landscapes
-    cfg_path = joinpath("%s", name, "pai_config.ini")
-    println("=== Running Circuitscape for ", name, " ===")
-    result = compute(cfg_path)
-    out_path = joinpath("%s", name, "pai_results_effective_resistances.txt")
-    open(out_path, "w") do io
-        println(io, "PA_ID\\tReff")
-        writedlm(io, result, \'\\t\')
+for (name, year) in pairs
+    year_dir = joinpath("%s", name, string(year))
+    cfg_path = joinpath(year_dir, "pai_config.ini")
+    result_path = joinpath(year_dir, "pai_results_effective_resistances.txt")
+    if isfile(result_path)
+        println("skip (already done): ", name, " ", year)
+        continue
     end
-    println("wrote ", out_path)
+    if !isfile(cfg_path)
+        println("skip (no config -- prep failed or not yet run): ", name, " ", year)
+        continue
+    end
+    try
+        println("=== Running Circuitscape for ", name, " ", year, " ===")
+        result = compute(cfg_path)
+        open(result_path, "w") do io
+            println(io, "PA_ID\\tReff")
+            writedlm(io, result, \'\\t\')
+        end
+        println("wrote ", result_path)
+    catch e
+        println("FAILED: ", name, " ", year, " -- ", e)
+    end
 end
-', paste0('["', paste(names(landscapes), collapse = '", "'), '"]'), out_root, out_root)
+', pairs_julia, out_root)
 writeLines(julia_script, file.path(out_root, "run_all_circuitscape.jl"))
 message("Wrote ", file.path(out_root, "run_all_circuitscape.jl"),
         " -- run this once in Julia (`julia run_all_circuitscape.jl` from a terminal, ",
-        "or include() it from a Julia session) to process every landscape.")
+        "or include() it from a Julia session). Safe to rerun after any interruption -- ",
+        "already-completed (landscape, year) pairs are skipped automatically.")
 
 ##############################################################################
-## Steps 10-11: Process results + map, per landscape (run after Julia finishes)
+## Steps 10-11: Process results + map, per (landscape, year) (run after
+## Julia finishes)
 ##############################################################################
-process_landscape_results <- function(cfg_name, nodes) {
-  out_dir <- file.path(out_root, cfg_name)
-  results_file <- file.path(out_dir, "pai_results_effective_resistances.txt")
+process_landscape_year_results <- function(cfg_name, year, nodes) {
+  year_dir <- file.path(out_root, cfg_name, as.character(year))
+  results_file <- file.path(year_dir, "pai_results_effective_resistances.txt")
   if (!file.exists(results_file)) {
-    message(cfg_name, ": no Circuitscape output yet -- run run_all_circuitscape.jl first.")
+    message(cfg_name, " ", year, ": no Circuitscape output yet -- run run_all_circuitscape.jl first.")
     return(invisible(NULL))
   }
 
@@ -701,33 +839,46 @@ process_landscape_results <- function(cfg_name, nodes) {
 
   nodes_pts <- st_point_on_surface(nodes)
   nodes_final <- merge(nodes_pts, pai_results, by = "PA_ID")
-  st_write(nodes_final, file.path(out_dir, "nodes_with_PAI.shp"), delete_layer = TRUE, quiet = TRUE)
+  st_write(nodes_final, file.path(year_dir, "nodes_with_PAI.shp"), delete_layer = TRUE, quiet = TRUE)
 
   landscape_PAI <- median(pai_results$Reff, na.rm = TRUE)
-  message(cfg_name, ": landscape-level PAI (median Reff) = ", round(landscape_PAI, 4),
+  message(cfg_name, " ", year, ": landscape-level PAI (median Reff) = ", round(landscape_PAI, 4),
           " across ", nrow(pai_results), " nodes")
 
   # Map: nodes colored by Reff, study area as context (mirrors Step 11 of the
   # South Africa script, applied to point nodes since these landscapes don't
   # have a consistent polygon-boundary source per node the way WDPA did).
-  study_area <- st_read(file.path(out_dir, "study_area.shp"), quiet = TRUE)
+  # study_area.shp lives at the landscape level (static, not per-year).
+  study_area <- st_read(file.path(out_root, cfg_name, "study_area.shp"), quiet = TRUE)
   rng <- range(nodes_final$Reff, na.rm = TRUE)
   pal <- colorRampPalette(c("#2c7bb6", "#ffffbf", "#d7191c"))(100)
   breaks <- seq(rng[1], rng[2], length.out = 101)
   cols <- pal[pmin(100, pmax(1, findInterval(nodes_final$Reff, breaks, all.inside = TRUE)))]
 
-  png(file.path(out_dir, paste0(cfg_name, "_PAI_map.png")), width = 1600, height = 1400, res = 170)
+  png(file.path(year_dir, paste0(cfg_name, "_", year, "_PAI_map.png")), width = 1600, height = 1400, res = 170)
   par(mar = c(1, 1, 3, 1))
   plot(st_geometry(study_area), col = "grey96", border = "grey70",
-       main = paste0("Protected Area Isolation -- ", cfg_name))
+       main = paste0("Protected Area Isolation -- ", cfg_name, " (", year, ")"))
   plot(st_geometry(nodes_final), col = cols, bg = cols, pch = 21, cex = 1.3, add = TRUE)
   legend_vals <- round(seq(rng[1], rng[2], length.out = 5), 2)
   legend("bottomleft", legend = legend_vals, fill = pal[round(seq(1, 100, length.out = 5))],
          title = "Reff (higher = more isolated)", bty = "n", cex = 0.8)
   dev.off()
 
-  invisible(nodes_final)
+  data.frame(landscape = cfg_name, year = year,
+             st_drop_geometry(nodes_final)[, c("PA_ID", "node_name", "Reff")])
 }
 
 # After running run_all_circuitscape.jl in Julia, come back and run:
-   for (name in names(landscapes)) process_landscape_results(name, node_sets[[name]])
+all_years_results <- list()
+for (name in names(landscapes)) {
+  for (year in years) {
+    res <- process_landscape_year_results(name, year, node_sets[[name]])
+    if (!is.null(res)) all_years_results[[paste(name, year)]] <- res
+  }
+}
+if (length(all_years_results) > 0) {
+  all_years_df <- do.call(rbind, all_years_results)
+  write.csv(all_years_df, file.path(out_root, "all_years_PAI.csv"), row.names = FALSE)
+  message("Wrote combined results table: ", file.path(out_root, "all_years_PAI.csv"))
+}

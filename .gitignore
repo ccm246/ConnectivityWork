@@ -11,6 +11,8 @@
 !PAI_WWF_workflow.R
 !PAI_replication_workflow.R
 !PAI_Calculation_Manual.md
+!pai_wwf_workflow_2018.R
+!corridor_resistance_trends.R
 
 # macOS
 .DS_Store
