@@ -47,6 +47,55 @@ surface, no NDVI/mixed-effects model).
 - **`PAI_Calculation_Manual.md`** -- the source method manual both scripts
   implement (Part B: R Workflow).
 
+  * **`PAI_WWF_workflow_parallel.R`** -- annual 2000-2024 WWF landscape
+  workflow used for the full multi-year analysis. It separates
+  year-invariant preparation from year-specific processing so nodes, study
+  areas, slope, and corridor/barrier masks are calculated once per landscape
+  and reused across all years. Static and annual resistance preparation uses
+  two parallel R workers; the generated Julia script then runs Circuitscape
+  sequentially across landscape-year combinations. The workflow is resumable
+  and skips completed preparation and Circuitscape results. Year-specific
+  outputs include `resistance_preContext.tif`, the final corridor-adjusted
+  resistance surface, Circuitscape configuration and results, node PAI scores,
+  and maps. Outputs land at
+  `WWF_PAI_outputs_all_years/<landscape>/` and
+  `WWF_PAI_outputs_all_years/<landscape>/<year>/`. Requires annual HFP
+  rasters at `hfp/hfp<year>.tif`.
+* **`run_all_years_parallel.bat`** -- Windows batch launcher for
+  `PAI_WWF_workflow_parallel.R`. Runs the parallel R preparation stage, the
+  generated Julia/Circuitscape workflow, and the final R results-processing
+  stage in sequence. Writes combined console output to
+  `workflow_all_years_parallel.log`.
+* **`PAI_WWF_corridor_comparison.R`** -- no-corridor comparison workflow
+  built on the completed outputs from `PAI_WWF_workflow_parallel.R`. The
+  regular multi-year workflow reduces resistance inside corridor polygons by
+  90 percent, using a corridor factor of 0.1. This script constructs the
+  comparison scenario from each year's existing
+  `resistance_preContext.tif`, retaining barrier effects where configured but
+  applying no corridor resistance reduction. It reuses the existing HFP and
+  slope calculations, static masks, protected-area nodes, and node rasters,
+  so only the alternative Circuitscape calculations must be run again.
+  Outputs land at `WWF_PAI_outputs_all_years_nocorridors/`. Writes
+  `corridor_node_score_comparison_all_years.csv` for node-level comparisons
+  and `corridor_landscape_PAI_comparison_all_years.csv` for annual
+  landscape-level median PAI comparisons.
+* **`run_corridor_comparison.bat`** -- Windows batch launcher for
+  `PAI_WWF_corridor_comparison.R`. Creates the no-corridor Circuitscape
+  inputs from existing pre-context resistance rasters, runs the generated
+  no-corridor Julia/Circuitscape workflow, and produces the node-level and
+  landscape-level comparison tables. Writes combined console output to
+  `corridor_comparison.log`.
+* **`plot_corridor_PAI_comparison.R`** -- creates three landscape time-series
+  plots from `corridor_landscape_PAI_comparison_all_years.csv`: current PAI
+  without the corridor resistance reduction, absolute PAI change from
+  applying the corridor reduction, and percent PAI change.
+* **`plot_PAI_corridor_ribbons.R`** -- creates a combined time-series plot in
+  which each solid landscape line is the current PAI without corridor
+  resistance reduction and the same-color shaded band extends to the PAI
+  obtained with reduced corridor resistance. The PAI axis is inverted so
+  lower isolation and better connectivity appear toward the top of the graph.
+
+
 ## Prerequisites
 
 **R packages:** `sf`, `terra`, `lwgeom`, `elevatr`, `progress` -- these link
