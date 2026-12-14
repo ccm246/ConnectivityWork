@@ -166,7 +166,19 @@ dir.create(out_root, showWarnings = FALSE)
 # Carpathian file and it recovered all 1439 with zero unrecoverable drops,
 # just slower (bisecting per-record took ~950s; 100-row chunks with
 # bisection only as a fallback for a chunk that still fails took ~37s).
-chunked_read_transform <- function(path, target_crs = 4326, chunk_size = 100) {
+# Some shapefiles ship without a .prj (confirmed on the 2026 Nepal TAL files, whose
+# coordinates are plain lon/lat degrees). st_transform() errors on a missing CRS,
+# so a spec can say assume_crs = 4326 to label such a layer before transforming.
+# Only applied when the layer's CRS is actually missing.
+set_missing_crs <- function(x, crs = NULL) {
+  if (!is.null(crs) && is.na(st_crs(x))) {
+    message("No CRS on input -- assuming EPSG:", crs)
+    st_crs(x) <- crs
+  }
+  x
+}
+
+chunked_read_transform <- function(path, target_crs = 4326, chunk_size = 100, assume_crs = NULL) {
   lyr <- st_layers(path)
   layer_name <- lyr$name[1]
   total <- lyr$features[1]
@@ -176,6 +188,7 @@ chunked_read_transform <- function(path, target_crs = 4326, chunk_size = 100) {
     q <- sprintf('SELECT * FROM "%s" LIMIT %d OFFSET %d', layer_name, limit, offset)
     x <- tryCatch(st_read(path, query = q, quiet = TRUE), error = function(e) NULL)
     if (is.null(x)) return(NULL)
+    x <- set_missing_crs(x, assume_crs)
     tryCatch(st_make_valid(st_transform(x, target_crs)), error = function(e) NULL)
   }
   read_valid_chunk <- function(offset, limit) {
@@ -214,8 +227,15 @@ load_features <- function(file_specs) {
     # transform/validate step -- see chunked_read_transform()'s comment:
     # the same class of corrupted-geometry record can throw at st_read()
     # time on some GDAL versions, not just later at transform time.
-    x <- tryCatch(st_make_valid(st_transform(st_read(spec$path, quiet = TRUE), 4326)), error = function(e) NULL)
-    if (is.null(x)) x <- chunked_read_transform(spec$path, target_crs = 4326)
+    x <- tryCatch(st_make_valid(st_transform(set_missing_crs(st_read(spec$path, quiet = TRUE), spec$assume_crs), 4326)), error = function(e) NULL)
+    if (is.null(x)) x <- chunked_read_transform(spec$path, target_crs = 4326, assume_crs = spec$assume_crs)
+    # Optional attribute filter, e.g. keep = list(field = "PA_BZ", values = "Protected Area")
+    # keeps core protected areas and drops buffer zones from a combined layer.
+    if (!is.null(spec$keep)) {
+      x <- x[x[[spec$keep$field]] %in% spec$keep$values, ]
+      message(basename(spec$path), ": kept ", nrow(x), " feature(s) with ", spec$keep$field,
+              " in {", paste(spec$keep$values, collapse = ", "), "}")
+    }
     if (!is.null(spec$name_field) && spec$name_field %in% names(x)) {
       node_name <- as.character(x[[spec$name_field]])
     } else {
@@ -236,7 +256,7 @@ load_features <- function(file_specs) {
 # 35 km^2 minimum-area filter is deliberately NOT applied here -- see the
 # header comment), then filters to features actually intersecting
 # query_boundary (the bbox pushdown alone can admit corner-of-bbox misses).
-extract_wdpa_pas <- function(query_boundary_sf) {
+extract_wdpa_pas <- function(query_boundary_sf, iucn_cats = NULL) {
   boundary_wgs84 <- st_transform(query_boundary_sf, 4326)
   bbox <- st_bbox(boundary_wgs84)
   bbox_wkt <- st_as_text(st_as_sfc(bbox))
@@ -253,6 +273,13 @@ extract_wdpa_pas <- function(query_boundary_sf) {
 
   pas <- pas[pas$STATUS != "Proposed" &
              !grepl("UNESCO-MAB Biosphere Reserve", pas$DESIG_ENG, ignore.case = TRUE), ]
+  # Optional per-landscape IUCN category filter (e.g. Sabah: strict core areas
+  # only, Ia and II). NULL keeps every category, as before.
+  if (!is.null(iucn_cats)) {
+    pas <- pas[pas$IUCN_CAT %in% iucn_cats, ]
+    if (nrow(pas) == 0) stop("extract_wdpa_pas: no WDPA records with IUCN_CAT in {",
+                             paste(iucn_cats, collapse = ", "), "} within the query boundary")
+  }
   pas <- st_make_valid(pas)
   pas <- pas[st_intersects(pas, st_union(boundary_wgs84), sparse = FALSE)[, 1], ]
 
@@ -459,7 +486,7 @@ prep_landscape <- function(cfg) {
     load_features(cfg$pa_files)
   } else {
     query_area <- derive_wdpa_query_area(corridors, cfg$boundary_file, cfg$buffer_m %||% 50000)
-    extract_wdpa_pas(query_area)
+    extract_wdpa_pas(query_area, cfg$iucn_cats)
   }
   message(nrow(nodes), " real PA node(s) loaded for ", cfg$name)
   if (nrow(nodes) < 2) {
@@ -484,19 +511,20 @@ prep_landscape <- function(cfg) {
 ##############################################################################
 ## Landscape configs
 ##############################################################################
-#nepal_dir <- file.path(wwf_dir, "Nepal polygons")
-#soknot_dir <- file.path(wwf_dir, "SOKNOT CORRIDOR NETWORK and Geoscope")
+nepal_dir <- file.path(wwf_dir, "Nepal polygons")
+nepal2026_dir <- file.path(base_dir, "Landscape_Connectivity_Nepal2026")  # 2026 Nepal TAL update
+soknot_dir <- file.path(wwf_dir, "SOKNOT CORRIDOR NETWORK and Geoscope")
 kanchan_dir <- file.path(wwf_dir, "Kanchan_UK")
-#pacha_dir <- file.path(wwf_dir, "PACHA corridor prioritization")
-#carpathian_bg_dir <- file.path(wwf_dir, "Carpathian", "Background data", "DATA_podklady")
-#carpathian_barriers_dir <- file.path(wwf_dir, "Carpathian", "Barriers", "DATA_bariery_FG")
-#carpathian_enet_dir <- file.path(wwf_dir, "Carpathian", "Ecological network", "DATA_ekologicka_sit")
+pacha_dir <- file.path(wwf_dir, "PACHA corridor prioritization")
+carpathian_bg_dir <- file.path(wwf_dir, "Carpathian", "Background data", "DATA_podklady")
+carpathian_barriers_dir <- file.path(wwf_dir, "Carpathian", "Barriers", "DATA_bariery_FG")
+carpathian_enet_dir <- file.path(wwf_dir, "Carpathian", "Ecological network", "DATA_ekologicka_sit")
 india_tal_dir <- file.path(wwf_dir, "India", "TAL")
 india_central_dir <- file.path(wwf_dir, "India", "Central_India", "MP")
 india_bhl_dir <- file.path(wwf_dir, "India", "BHL")
 india_wicl_dir <- file.path(wwf_dir, "India", "WICL")
-#kaza_dir <- file.path(wwf_dir, "kaza")
-#kaza_corridors_dir <- file.path(kaza_dir, "kazacorridors")
+kaza_dir <- file.path(wwf_dir, "kaza")
+kaza_corridors_dir <- file.path(kaza_dir, "kazacorridors")
 koridor_seka_dir <- file.path(wwf_dir, "Koridor SEKA")
 
 # .kmz files are zip archives -- GDAL's KML driver needs an explicit
@@ -512,42 +540,51 @@ landscapes <- list(
   # files are corrupted (stripped by an email security scanner -- see header
   # comment) and are omitted: Dudhwa-Katerniaghat, Lagga-bagga,
   # dudhwa-kishanpur.
-  # Nepal_TAL = list(
-  #   name = "Nepal_TAL",
-  #   pa_files = list(
-  #     list(path = file.path(nepal_dir, "tal_pas2026_dd.shp"), name_field = "PAS_NAME"),
-  #     list(path = file.path(nepal_dir, "tal_india_pas.shp"), name_field = "TMU_NAME")
-  #   ),
-  #   corridor_files = list(
-  #     list(path = file.path(kanchan_dir, "final_tal_13corrid_may2026_dd.shp"), name_field = "NAME_"),
-  #     list(path = file.path(india_tal_dir, "Chila-motichur_corridor.shp"), name_field = "Name"),
-  #     list(path = file.path(india_tal_dir, "Kansrao-Barkot_corridor.shp"), name_field = "Name"),
-  #     list(path = file.path(india_tal_dir, "Lachhiwala-Thano_corridor.shp"), name_field = "Name"),
-  #     list(path = file.path(india_tal_dir, "Lansdowne_corridor.shp"), name_field = "Name"),
-  #     list(path = file.path(india_tal_dir, "Song_river_corridor.shp"), name_field = "Name"),
-  #     list(path = file.path(india_tal_dir, "Teenpani_corridor.shp"), name_field = "Name"),
-  #     list(path = file.path(india_tal_dir, "Thano_Barkot corridor.shp"), name_field = "Name"),
-  #     list(path = file.path(india_tal_dir, "Yamun_river_corridor.shp"), name_field = "Name"),
-  #     list(path = vsizip_kml(file.path(india_tal_dir, "kml file Garha corridor.kmz")), name_field = "Name")
-  #   ),
-  #   boundary_file = file.path(nepal_dir, "talb_dd.shp"),
-  #   buffer_m = 50000,
-  #   resample_fact = NULL
-  # ),
-  # # No bespoke PA layer exists for SOKNOT (Tanzania) -- nodes are extracted
+  Nepal_TAL = list(
+    name = "Nepal_TAL",
+    pa_files = list(
+      # 2026 update: the 6 Nepal TAL core protected areas (Parsa, Chitwan,
+      # Krishnasaar, Shuklaphanta, Banke, Bardia). The same file also holds 5
+      # buffer zones, which are not nodes -- filtered out via keep=. No .prj
+      # ships with it, hence assume_crs.
+      list(path = file.path(nepal2026_dir, "protected_area_tal_nepal.shp"), name_field = "PAS_NAME_",
+           keep = list(field = "PA_BZ", values = "Protected Area"), assume_crs = 4326),
+      list(path = file.path(nepal_dir, "tal_india_pas.shp"), name_field = "TMU_NAME")
+    ),
+    corridor_files = list(
+      # 2026 update: 13 Nepal TAL biological corridors (replaces Kanchan_UK's
+      # final_tal_13corrid_may2026_dd.shp). LOW_HIGH_R holds the Connectivity
+      # Importance rank (High/Low) -- not used yet; every corridor gets the same
+      # corridor_factor.
+      list(path = file.path(nepal2026_dir, "biological_corridor_tal_nepal.shp"), name_field = "NAME_", assume_crs = 4326),
+      list(path = file.path(india_tal_dir, "Chila-motichur_corridor.shp"), name_field = "Name"),
+      list(path = file.path(india_tal_dir, "Kansrao-Barkot_corridor.shp"), name_field = "Name"),
+      list(path = file.path(india_tal_dir, "Lachhiwala-Thano_corridor.shp"), name_field = "Name"),
+      list(path = file.path(india_tal_dir, "Lansdowne_corridor.shp"), name_field = "Name"),
+      list(path = file.path(india_tal_dir, "Song_river_corridor.shp"), name_field = "Name"),
+      list(path = file.path(india_tal_dir, "Teenpani_corridor.shp"), name_field = "Name"),
+      list(path = file.path(india_tal_dir, "Thano_Barkot corridor.shp"), name_field = "Name"),
+      list(path = file.path(india_tal_dir, "Yamun_river_corridor.shp"), name_field = "Name"),
+      list(path = vsizip_kml(file.path(india_tal_dir, "kml file Garha corridor.kmz")), name_field = "Name")
+    ),
+    boundary_file = file.path(nepal_dir, "talb_dd.shp"),
+    buffer_m = 50000,
+    resample_fact = NULL
+  ),
+  # No bespoke PA layer exists for SOKNOT (Tanzania) -- nodes are extracted
   # from WDPA within SOKNOT BOUNDARY.shp. The corridor network becomes
   # low-resistance context instead of nodes.
-  # SOKNOT = list(
-  #   name = "SOKNOT",
-  #   pa_files = NULL,
-  #   corridor_files = list(
-  #     list(path = file.path(soknot_dir, "SOKNOT CORRIDOR NETWORK.shp"), name_field = "Corridor")
-  #   ),
-  #   boundary_file = file.path(soknot_dir, "SOKNOT BOUNDARY.shp"),
-  #   buffer_m = 50000,
-  #   resample_fact = NULL
-  # ),
-  # # prioritization_core_areas.shp (59 core habitat patches, PatchID field)
+  SOKNOT = list(
+    name = "SOKNOT",
+    pa_files = NULL,
+    corridor_files = list(
+      list(path = file.path(soknot_dir, "SOKNOT CORRIDOR NETWORK.shp"), name_field = "Corridor")
+    ),
+    boundary_file = file.path(soknot_dir, "SOKNOT BOUNDARY.shp"),
+    buffer_m = 50000,
+    resample_fact = NULL
+  ),
+  # prioritization_core_areas.shp (59 core habitat patches, PatchID field)
   # previously had a note about a corrupted record blocking its use -- that
   # no longer reproduces on the current GDAL/sf version (it reads as 59
   # valid MULTIPOLYGON features; 4 are topologically invalid but
@@ -555,19 +592,19 @@ landscapes <- list(
   # both the PA nodes and the boundary (its own union). corridorID values
   # (e.g. "1_13") reference the pair of core-patch IDs each corridor links --
   # PACHA_corridors_with_scores.shp is now corridor context, not nodes.
-  # PACHA = list(
-  #   name = "PACHA",
-  #   pa_files = list(
-  #     list(path = file.path(pacha_dir, "extracted_core", "prioritization_core_areas.shp"), name_field = "PatchID")
-  #   ),
-  #   corridor_files = list(
-  #     list(path = file.path(pacha_dir, "extracted", "PACHA_corridors_with_scores.shp"), name_field = "corridorID")
-  #   ),
-  #   boundary_file = file.path(pacha_dir, "extracted_core", "prioritization_core_areas.shp"),
-  #   buffer_m = 50000,
-  #   resample_fact = NULL
-  # ),
-  # # All three former sub-projects (Begahak, SD Guthrie, Softwoods/KLK) pooled
+  PACHA = list(
+    name = "PACHA",
+    pa_files = list(
+      list(path = file.path(pacha_dir, "extracted_core", "prioritization_core_areas.shp"), name_field = "PatchID")
+    ),
+    corridor_files = list(
+      list(path = file.path(pacha_dir, "extracted", "PACHA_corridors_with_scores.shp"), name_field = "corridorID")
+    ),
+    boundary_file = file.path(pacha_dir, "extracted_core", "prioritization_core_areas.shp"),
+    buffer_m = 50000,
+    resample_fact = NULL
+  ),
+  # All three former sub-projects (Begahak, SD Guthrie, Softwoods/KLK) pooled
   # into one connected Sabah landscape per your call, rather than run
   # separately. Boundary is the union of the two relevant named landscape
   # boundaries (Tawau-Kunak + Tabin, adjacent to each other) -- NOT
@@ -577,24 +614,28 @@ landscapes <- list(
   # either (ecological_corridors.gdb is present but fails to open even with
   # the OpenFileGDB driver -- "GDAL Error: Open failed" -- so it isn't a
   # usable source); nodes come from WDPA within that same boundary union.
-  # Sabah = list(
-  #   name = "Sabah",
-  #   pa_files = NULL,
-  #   corridor_files = list(
-  #     list(path = file.path(sabah_extracted_dir, "begahak_ecological_corridor", "Begahak Ecological Corridor.shp"), name_field = NULL),
-  #     list(path = file.path(sabah_extracted_dir, "sd_guthrie_corridors", "SD Guthrie Corridor 1.shp"), name_field = NULL),
-  #     list(path = file.path(sabah_extracted_dir, "sd_guthrie_corridors", "SD Guthrie Corridor 2.shp"), name_field = "RV_NAME"),
-  #     list(path = file.path(sabah_extracted_dir, "sabah_softwoods_corridor", "Sabah Softwoods Corridor.shp"), name_field = NULL),
-  #     list(path = file.path(sabah_extracted_dir, "klk_bukit_tabin", "KLK_Bukit Tabin.shp"), name_field = NULL)
-  #   ),
-  #   boundary_file = c(
-  #     file.path(sabah_extracted_dir, "landscape_boundaries", "Tawau-Kunak landscape.shp"),
-  #     file.path(sabah_extracted_dir, "landscape_boundaries", "Tabin landscape.shp")
-  #   ),
-  #   buffer_m = 50000,
-  #   resample_fact = NULL
-  # ),
-  # # New landscape. CG_enetwork_final.shp is a pre-built, already-classified
+  Sabah = list(
+    name = "Sabah",
+    pa_files = NULL,
+    # Only strict-protection WDPA categories count as core areas here
+    # (IUCN Ia = strict nature reserve, II = national park); other WDPA
+    # categories in Sabah are excluded from the node set.
+    iucn_cats = c("Ia", "II"),
+    corridor_files = list(
+      list(path = file.path(sabah_extracted_dir, "begahak_ecological_corridor", "Begahak Ecological Corridor.shp"), name_field = NULL),
+      list(path = file.path(sabah_extracted_dir, "sd_guthrie_corridors", "SD Guthrie Corridor 1.shp"), name_field = NULL),
+      list(path = file.path(sabah_extracted_dir, "sd_guthrie_corridors", "SD Guthrie Corridor 2.shp"), name_field = "RV_NAME"),
+      list(path = file.path(sabah_extracted_dir, "sabah_softwoods_corridor", "Sabah Softwoods Corridor.shp"), name_field = NULL),
+      list(path = file.path(sabah_extracted_dir, "klk_bukit_tabin", "KLK_Bukit Tabin.shp"), name_field = NULL)
+    ),
+    boundary_file = c(
+      file.path(sabah_extracted_dir, "landscape_boundaries", "Tawau-Kunak landscape.shp"),
+      file.path(sabah_extracted_dir, "landscape_boundaries", "Tabin landscape.shp")
+    ),
+    buffer_m = 50000,
+    resample_fact = NULL
+  ),
+  # New landscape. CG_enetwork_final.shp is a pre-built, already-classified
   # connectivity product (WWF's own modeled ecological network), not raw PA
   # polygons -- real PA nodes come from WDPA within carpathians_border.shp.
   # All 3 categories in the clipped ecological network (favorable/suitable
@@ -602,21 +643,21 @@ landscapes <- list(
   # (low-resistance) context, since WWF modeled the whole layer as
   # permeable/connective habitat. Barriers (major roads + settlements) are
   # unique to this landscape and become high-resistance context.
-  # Carpathian = list(
-  #   name = "Carpathian",
-  #   pa_files = NULL,
-  #   corridor_files = list(
-  #     list(path = file.path(carpathian_enet_dir, "CG_enetwork_final_clip.shp"), name_field = "SUBC_NAME")
-  #   ),
-  #   barrier_files = list(
-  #     list(path = file.path(carpathian_barriers_dir, "CG_siln_D1_diss.shp"), name_field = "fclass"),
-  #     list(path = file.path(carpathian_barriers_dir, "settlement_diss.shp"), name_field = NULL)
-  #   ),
-  #   boundary_file = file.path(carpathian_bg_dir, "carpathians_border.shp"),
-  #   buffer_m = 50000,
-  #   resample_fact = NULL
-  # ),
-  # # New landscape. India/TAL is folded into Nepal_TAL above (see that entry's
+  Carpathian = list(
+    name = "Carpathian",
+    pa_files = NULL,
+    corridor_files = list(
+      list(path = file.path(carpathian_enet_dir, "CG_enetwork_final_clip.shp"), name_field = "SUBC_NAME")
+    ),
+    barrier_files = list(
+      list(path = file.path(carpathian_barriers_dir, "CG_siln_D1_diss.shp"), name_field = "fclass"),
+      list(path = file.path(carpathian_barriers_dir, "settlement_diss.shp"), name_field = NULL)
+    ),
+    boundary_file = file.path(carpathian_bg_dir, "carpathians_border.shp"),
+    buffer_m = 50000,
+    resample_fact = NULL
+  ),
+  # New landscape. India/TAL is folded into Nepal_TAL above (see that entry's
   # comment), and India/WGNL is an empty folder with no data yet, so neither
   # appears here. The remaining 3 subregions are geographically distant from
   # each other and from TAL, so each is its own landscape. None ships a
@@ -657,18 +698,18 @@ landscapes <- list(
   # Southern Africa: Angola/Botswana/Namibia/Zambia/Zimbabwe). No bespoke PA
   # layer ships here either -- nodes come from WDPA within kaza_boundary_2014.
   # shp. All 3 corridor files become low-resistance context.
-  # KAZA = list(
-  #   name = "KAZA",
-  #   pa_files = NULL,
-  #   corridor_files = list(
-  #     list(path = file.path(kaza_corridors_dir, "CorridorBuffer_FeatureToPoly.shp"), name_field = NULL),
-  #     list(path = file.path(kaza_corridors_dir, "LowerWestZambezi_EleCorridors_origin.shp"), name_field = "Name"),
-  #     list(path = file.path(kaza_corridors_dir, "Wildlife_corridors_IRDNC.shp"), name_field = "ALT_NAME")
-  #   ),
-  #   boundary_file = file.path(kaza_dir, "kaza_boundary_2014.shp"),
-  #   buffer_m = 50000,
-  #   resample_fact = NULL
-  # ),
+  KAZA = list(
+    name = "KAZA",
+    pa_files = NULL,
+    corridor_files = list(
+      list(path = file.path(kaza_corridors_dir, "CorridorBuffer_FeatureToPoly.shp"), name_field = NULL),
+      list(path = file.path(kaza_corridors_dir, "LowerWestZambezi_EleCorridors_origin.shp"), name_field = "Name"),
+      list(path = file.path(kaza_corridors_dir, "Wildlife_corridors_IRDNC.shp"), name_field = "ALT_NAME")
+    ),
+    boundary_file = file.path(kaza_dir, "kaza_boundary_2014.shp"),
+    buffer_m = 50000,
+    resample_fact = NULL
+  ),
   # New landscape (SEKA -- Sebangau Katingan Landscape, Central Kalimantan,
   # Indonesian Borneo). No bespoke PA layer or boundary file ships here --
   # nodes come from WDPA within a buffered envelope of the corridor files
