@@ -94,6 +94,17 @@ surface, no NDVI/mixed-effects model).
   resistance reduction and the same-color shaded band extends to the PAI
   obtained with reduced corridor resistance. The PAI axis is inverted so
   lower isolation and better connectivity appear toward the top of the graph.
+* **`PAI_WWF_workflow_HM.R`** -- the parallel workflow driven by the Global Human
+  Modification index (gHM, 2022; Theobald et al.) instead of HFP, at 300 m or 90 m.
+  Usage: Rscript PAI_WWF_workflow_HM.R <extents|prep|results|check> <90|300> <scenarios>.
+  Reads from ~/Desktop/ConnectivityWork/hm/ (hm/300m/<global *_TYPE_*.tif> or
+  hm/<res>m/<landscape>/<TYPE>.tif clips; 90 m clips come from Google Earth
+  Engine, bounding boxes from extents). Reuses nodes, study areas and corridors
+  from the HFP run when present, so HFP and HM share identical PA nodes. Scenarios
+  (all-threats baseline, power transforms, recombined threat classes with custom
+  weights) are defined in hm_scenarios at the top of the script. Outputs land at
+  WWF_PAI_outputs_HM300/ and WWF_PAI_outputs_HM90/. See the script header.
+
 
 
 ## Prerequisites
@@ -153,7 +164,7 @@ place it locally, matching the paths each script's header sets up
 4. Back in R, run Steps 10-11 to merge Circuitscape's results onto the
    node shapefile and produce the isolation map.
 
-### Known gotchas (already fixed in these scripts, worth knowing about)
+### Known potential issues (already fixed in these scripts, worth knowing about)
 
 - Julia does not expand `~` in file paths the way R does -- any path
   handed to Julia (e.g. in a generated `.jl` script) needs to be absolute
