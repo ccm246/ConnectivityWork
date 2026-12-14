@@ -236,6 +236,21 @@ load_features <- function(file_specs) {
       message(basename(spec$path), ": kept ", nrow(x), " feature(s) with ", spec$keep$field,
               " in {", paste(spec$keep$values, collapse = ", "), "}")
     }
+    # Optional arbitrary filter: spec$filter is a function(sf) -> sf (e.g. drop
+    # Proposed / UNESCO-MAB records from a WDPA-style layer).
+    if (!is.null(spec$filter)) {
+      x <- spec$filter(x)
+      message(basename(spec$path), ": ", nrow(x), " feature(s) after filter")
+    }
+    # Optional spatial clip: keep features intersecting spec$clip_to (boundary
+    # file path(s)) buffered by spec$clip_buffer_m metres -- the same region
+    # extract_wdpa_pas() queries for landscapes that use WDPA instead.
+    if (!is.null(spec$clip_to)) {
+      clip_geom <- st_buffer(read_union_boundary(spec$clip_to), dist = spec$clip_buffer_m %||% 0,
+                             endCapStyle = "FLAT")
+      x <- x[lengths(st_intersects(x, clip_geom)) > 0, ]
+      message(basename(spec$path), ": ", nrow(x), " feature(s) within the clip boundary")
+    }
     if (!is.null(spec$name_field) && spec$name_field %in% names(x)) {
       node_name <- as.character(x[[spec$name_field]])
     } else {
@@ -571,12 +586,20 @@ landscapes <- list(
     buffer_m = 50000,
     resample_fact = NULL
   ),
-  # No bespoke PA layer exists for SOKNOT (Tanzania) -- nodes are extracted
-  # from WDPA within SOKNOT BOUNDARY.shp. The corridor network becomes
-  # low-resistance context instead of nodes.
+  # SOKNOT (Southern Kenya-Northern Tanzania). Nodes come from the updated
+  # core-area layer PAs_TZ_KE.shp (WDPA-schema, Kenya + Tanzania, in the SOKNOT
+  # folder) instead of a live WDPA extraction: clipped to SOKNOT BOUNDARY.shp
+  # + 50 km (the region the WDPA query used), with the same STATUS != Proposed /
+  # no UNESCO-MAB filters the WDPA extraction applied. The corridor network
+  # becomes low-resistance context instead of nodes.
   SOKNOT = list(
     name = "SOKNOT",
-    pa_files = NULL,
+    pa_files = list(
+      list(path = file.path(soknot_dir, "PAs_TZ_KE.shp"), name_field = "NAME",
+           filter = function(x) x[x$STATUS != "Proposed" &
+                                  !grepl("UNESCO-MAB Biosphere Reserve", x$DESIG_ENG, ignore.case = TRUE), ],
+           clip_to = file.path(soknot_dir, "SOKNOT BOUNDARY.shp"), clip_buffer_m = 50000)
+    ),
     corridor_files = list(
       list(path = file.path(soknot_dir, "SOKNOT CORRIDOR NETWORK.shp"), name_field = "Corridor")
     ),
