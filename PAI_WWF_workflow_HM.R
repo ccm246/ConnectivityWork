@@ -139,7 +139,9 @@ hm_layer_path <- function(landscape, type, res = hm_res) {
   d <- file.path(hm_dir, paste0(res, "m"))
   clip <- file.path(d, landscape, paste0(type, ".tif"))
   if (file.exists(clip)) return(clip)
-  g <- list.files(d, pattern = sprintf("_%s_.*\\.tif$", type), full.names = TRUE)
+  # HI (human accessibility) and HA are interchangeable in the published file names.
+  alt <- if (type == "HI") "(HI|HA)" else type
+  g <- list.files(d, pattern = sprintf("_%s_.*\\.tif$", alt), full.names = TRUE)
   g <- g[grepl("2022", basename(g))]
   if (length(g) == 0) stop("no HM layer found for ", landscape, " type ", type, " (looked for ", clip,
                            " and a global *_", type, "_*.tif with 2022 in ", d, ")")
@@ -259,6 +261,8 @@ chunked_read_transform <- function(path, target_crs = 4326, chunk_size = 100, as
 # that otherwise silently break downstream rasterize/union calls.
 load_features <- function(file_specs) {
   parts <- lapply(file_specs, function(spec) {
+    # Say WHICH file is missing instead of a bare GDAL "Open failed".
+    if (!grepl("^/vsi", spec$path) && !file.exists(spec$path)) stop("input file not found: ", spec$path)
     # Read + transform + validate wrapped as one tryCatch, not just the
     # transform/validate step -- see chunked_read_transform()'s comment:
     # the same class of corrupted-geometry record can throw at st_read()
@@ -345,7 +349,12 @@ extract_wdpa_pas <- function(query_boundary_sf, iucn_cats = NULL) {
 # derive_study_area() and derive_wdpa_query_area() below.
 read_union_boundary <- function(boundary_path) {
   boundary_geoms <- lapply(boundary_path, function(p) {
-    st_geometry(st_make_valid(st_transform(st_read(p, quiet = TRUE), 4326)))
+    if (!grepl("^/vsi", p) && !file.exists(p)) stop("boundary file not found: ", p)
+    x <- tryCatch(st_make_valid(st_transform(st_read(p, quiet = TRUE), 4326)), error = function(e) NULL)
+    # Same corrupted-geometry recovery as load_features() (PACHA's core areas are
+    # also its boundary, and contain the bad '11528' record).
+    if (is.null(x)) x <- chunked_read_transform(p, target_crs = 4326)
+    st_geometry(x)
   })
   st_union(do.call(c, boundary_geoms))
 }
@@ -414,6 +423,13 @@ rasterize_nodes <- function(nodes, template, out_dir) {
   nodes_pts <- st_point_on_surface(nodes)
   nodes_pts_for_raster <- project(vect(nodes_pts), crs(template))
   pa_raster <- rasterize(nodes_pts_for_raster, template, field = "PA_ID")
+  # Circuitscape sees one node per cell: nodes that share a cell (coarse grid) or
+  # fall outside the raster silently disappear from the run.
+  n_kept <- length(stats::na.omit(unique(values(pa_raster))))
+  if (n_kept < nrow(nodes)) {
+    warning(n_kept, " of ", nrow(nodes), " nodes survive rasterization at this resolution ",
+            "(others share a cell with another node or fall outside the raster).", call. = FALSE)
+  }
   writeRaster(pa_raster, file.path(out_dir, "pa_centroids.tif"), overwrite = TRUE)
   writeRaster(pa_raster, file.path(out_dir, "pa_centroids.asc"), filetype = "AAIGrid",
               overwrite = TRUE, NAflag = -9999)
@@ -553,6 +569,13 @@ prep_landscape_scenario <- function(cfg, scenario, static, corridor_factor = 0.1
     resistance_slopeAdj <- ifel(static$barrier_mask, resistance_slopeAdj * barrier_factor, resistance_slopeAdj)
   }
   writeRaster(resistance_slopeAdj, file.path(scen_dir, "resistance_final.tif"), overwrite = TRUE)
+
+  # Nodes whose cell has no resistance (e.g. HM is NA over water) cannot be solved.
+  n_bad <- global(!is.na(static$pa_raster) & is.na(resistance_slopeAdj), "sum", na.rm = TRUE)[1, 1]
+  if (!is.na(n_bad) && n_bad > 0) {
+    warning(cfg$name, " ", scenario, ": ", n_bad, " node cell(s) have NA resistance (water/no data); ",
+            "Circuitscape may fail or drop them.", call. = FALSE)
+  }
 
   static_dir <- file.path(out_root, cfg$name)
   # 90 m grids are large enough to risk OOM kills (Carpathian needed this under HFP).
@@ -867,7 +890,11 @@ if (run_mode == "check") {
       data.frame(landscape = nm, res_m = hm_res,
                  mean_abs_diff = global(d, "mean", na.rm = TRUE)[1, 1],
                  max_abs_diff = global(d, "max", na.rm = TRUE)[1, 1],
-                 cor = layerCor(c(aa, rec), "pearson", na.rm = TRUE)$correlation[1, 2])
+                 cor = {
+                   lc <- layerCor(c(aa, rec), "pearson", na.rm = TRUE)
+                   m <- if (!is.null(lc$correlation)) lc$correlation else if (!is.null(lc$pearson)) lc$pearson else lc[[1]]
+                   m[1, 2]
+                 })
     }, error = function(e) data.frame(landscape = nm, res_m = hm_res, mean_abs_diff = NA,
                                        max_abs_diff = NA, cor = NA, note = conditionMessage(e)))
     res
@@ -917,12 +944,43 @@ run_parallel_prep <- function(worker_count = as.integer(Sys.getenv("PAI_WORKERS"
 }
 
 if (run_mode == "prep") {
+  # Debug aid: PAI_DEBUG=1 [PAI_ONLY=Nepal_TAL,PACHA] runs static prep one landscape
+  # at a time in this R session and prints the full call stack at the failing line.
+  if (nzchar(Sys.getenv("PAI_DEBUG"))) {
+    only <- strsplit(Sys.getenv("PAI_ONLY", ""), ",")[[1]]
+    for (cfg in landscapes) {
+      if (length(only) && !(cfg$name %in% only)) next
+      message("--- DEBUG static prep: ", cfg$name)
+      withCallingHandlers(
+        tryCatch(prep_landscape_static(cfg), error = function(e) message("FAILED: ", conditionMessage(e))),
+        error = function(e) { message("Call stack:"); print(utils::tail(sys.calls(), 12)) })
+    }
+    quit(save = "no")
+  }
+  # Fail fast (before any workers start) if the HM layers are not in place.
+  missing_hm <- Filter(function(n) inherits(try(hm_layer_path(n, "AA"), silent = TRUE), "try-error"), names(landscapes))
+  if (length(missing_hm)) stop("No HM 'AA' layer for: ", paste(missing_hm, collapse = ", "),
+    ". Put the global 2022 files (names containing _AA_ ... 2022 ... .tif, and the other classes) in ",
+    file.path(hm_dir, paste0(hm_res, "m")), " or per-landscape clips in ", file.path(hm_dir, paste0(hm_res, "m"), "<landscape>", "AA.tif"))
   run_parallel_prep()
 
   ## Step 9: companion Julia script (resumable; skips finished/unprepared pairs)
   # Every prepped (landscape, scenario) folder found now, so one script covers all scenarios run so far.
   cfgs <- Sys.glob(file.path(out_root, "*", "*", "pai_config.ini"))
   pairs_df <- data.frame(name = basename(dirname(dirname(cfgs))), scenario = basename(dirname(cfgs)))
+  # Step 9 (Circuitscape) runs in Julia, not R. R cannot call it directly here, so
+  # this block WRITES a small Julia script (run_all_circuitscape.jl) that you run
+  # afterwards from a terminal. The Julia code is the text inside sprintf('...');
+  # sprintf fills the two %s placeholders: (1) the list of (landscape, scenario)
+  # pairs, built on the line below as Julia text like [("SOKNOT", "baseline"), ...],
+  # and (2) the output folder out_root. What the Julia script then does, for every
+  # pair: skip it if its result file already exists (so reruns resume where they
+  # stopped); skip it if prep never wrote its pai_config.ini; otherwise run
+  # Circuitscape on that config and save the effective resistance of every node
+  # (PA_ID, Reff) to pai_results_effective_resistances.txt. A failure in one pair
+  # prints FAILED and moves on to the next instead of stopping everything.
+  # Escapes: inside this R string, \\t is how a literal \t reaches Julia (a tab
+  # between the two output columns) and \' is a literal single quote.
   pairs_julia <- paste0("[", paste0('("', pairs_df$name, '", "', pairs_df$scenario, '")', collapse = ", "), "]")
   julia_script <- sprintf('
 using Circuitscape, DelimitedFiles
