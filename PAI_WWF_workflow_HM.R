@@ -626,7 +626,7 @@ output_file = %s/pai_results
 ## Landscape configs
 ##############################################################################
 nepal_dir <- file.path(wwf_dir, "Nepal polygons")
-nepal2026_dir <- file.path(base_dir, "Landscape_Connectivity_Nepal2026")  # 2026 Nepal TAL update
+nepal2026_dir <- file.path(wwf_dir, "Landscape_Connectivity_Nepal2026")  # 2026 Nepal TAL update
 soknot_dir <- file.path(wwf_dir, "SOKNOT CORRIDOR NETWORK and Geoscope")
 kanchan_dir <- file.path(wwf_dir, "Kanchan_UK")
 pacha_dir <- file.path(wwf_dir, "PACHA corridor prioritization")
